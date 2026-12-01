@@ -220,6 +220,7 @@ async function load() {
     else if (!data.last_sync) setStatus("loading", "Première synchro en cours…");
     else if (warnings.length) setStatus("warn", `Synchro partielle (${warnings.length})`, "En erreur : " + warnings.join(", "));
     else setStatus("ok", "Synchronisé");
+    renderDiscord();
     const missing = state.events.filter((e) => e.missing).length;
     $("missing-pill").hidden = !missing;
     $("missing-pill").textContent = `⚠ ${missing} manquant${missing > 1 ? "s" : ""}`;
@@ -232,7 +233,18 @@ async function load() {
   }
 }
 
+function renderDiscord() {
+  const { discord_link: link, discord_invite: invite } = state.links;
+  $("discord-link").hidden = !link;
+  $("discord-invite").hidden = !invite;
+  if (link) $("discord-link").href = link;
+  if (invite) $("discord-invite").href = invite;
+  $("discord-banner").hidden = !(link || invite) || store("discord-hidden") === "1";
+}
+
 // ---------------------------------------------------------------- wiring
+
+$("discord-close").onclick = () => { store("discord-hidden", "1"); $("discord-banner").hidden = true; };
 
 function shiftMonth(delta) {
   state.month = new Date(state.month.getFullYear(), state.month.getMonth() + delta, 1);

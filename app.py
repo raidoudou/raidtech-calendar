@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -41,6 +42,15 @@ JELLYFIN_API_KEY = os.environ.get("JELLYFIN_API_KEY", "")
 JELLYFIN_PUBLIC_URL = (os.environ.get("JELLYFIN_PUBLIC_URL") or JELLYFIN_URL).rstrip("/")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 DIGEST_HOUR = min(23, env_int("DIGEST_HOUR", 9, 0))
+DISCORD_INVITE_URL = os.environ.get("DISCORD_INVITE_URL", "").strip()
+# Where people link Discord to their Jellyfin account. The Raidtech RPC widget lives on
+# the Jellyfin preferences page and chains into JellyfinSecurity's link flow when needed.
+DISCORD_LINK_URL = (os.environ.get("DISCORD_LINK_URL") or (
+    f"{JELLYFIN_PUBLIC_URL}/web/#/mypreferencesmenu" if JELLYFIN_PUBLIC_URL else "")).strip()
+BOT_API_TOKEN = os.environ.get("BOT_API_TOKEN", "").strip()
+CALENDAR_PUBLIC_URL = os.environ.get("CALENDAR_PUBLIC_URL", "").rstrip("/")
+WATCHING_DAYS = env_int("WATCHING_DAYS", 60, 1)
+ANNOUNCE_PAST_DAYS = 7
 
 SYNC_SECONDS = env_int("SYNC_SECONDS", 3600, 300)
 MEDIA_CACHE_HOURS = env_int("MEDIA_CACHE_HOURS", 6, 1)
@@ -169,6 +179,11 @@ SCHEMA = """
     CREATE TABLE IF NOT EXISTS library (media_key TEXT PRIMARY KEY, jellyfin_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS availability (event_id TEXT PRIMARY KEY, jellyfin_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS notified_missing (event_id TEXT PRIMARY KEY, notified_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS audience (
+        media_key TEXT NOT NULL, person_key TEXT NOT NULL,
+        jellyfin_user_id TEXT, seerr_user_id INTEGER, name TEXT NOT NULL, reasons TEXT NOT NULL,
+        PRIMARY KEY (media_key, person_key)
+    );
 """
 
 
@@ -180,7 +195,7 @@ def init_db():
         if not row or row["value"] != SCHEMA_VERSION:
             log.info("Migration du schéma SQLite vers la version %s (reconstruction du cache)", SCHEMA_VERSION)
             for table in ("events", "media_sync", "media_cache", "season_cache", "library",
-                          "availability", "notified_missing"):
+                          "availability", "notified_missing", "audience"):
                 db.execute(f"DROP TABLE IF EXISTS {table}")
             db.execute("DELETE FROM sync_state WHERE key='last_sync'")
         db.executescript(SCHEMA)
@@ -257,6 +272,11 @@ def jellyfin_enabled():
 def is_not_found(exc):
     response = getattr(exc, "response", None)
     return response is not None and response.status_code == 404
+
+
+def norm_guid(value):
+    """Jellyfin ids appear with and without dashes depending on the endpoint."""
+    return str(value or "").replace("-", "").lower()
 
 
 def image_url(path):
@@ -480,13 +500,21 @@ def get_jellyfin_media():
 
 
 def collect_candidates():
-    candidates = {}
+    """Returns (candidates, library, jellyfin_ok, requesters).
+
+    requesters maps media_key -> {Seerr user id: Jellyfin user id or None}.
+    """
+    candidates, requesters = {}, {}
     for req in get_requests():
         media = req.get("media") or {}
         kind = media.get("mediaType") or req.get("mediaType") or req.get("type")
         tmdb_id = media.get("tmdbId") or req.get("mediaId") or media.get("id")
         if kind not in ("movie", "tv") or not tmdb_id:
             continue
+        requested_by = req.get("requestedBy") or {}
+        if requested_by.get("id") is not None:
+            requesters.setdefault(f"{kind}:{tmdb_id}", {})[int(requested_by["id"])] = (
+                norm_guid(requested_by.get("jellyfinUserId")) or None)
         selection = candidates.setdefault((kind, str(tmdb_id)), {"seasons": set(), "all_seasons": False})
         seasons = req.get("seasons")
         if isinstance(seasons, list) and seasons:
@@ -512,7 +540,7 @@ def collect_candidates():
         selection = candidates.setdefault(key, {"seasons": set(), "all_seasons": False})
         if item["mediaType"] == "tv":
             selection["all_seasons"] = True
-    return candidates, library, jellyfin_ok
+    return candidates, library, jellyfin_ok, requesters
 
 
 # --------------------------------------------------------------------------- #
@@ -719,6 +747,127 @@ def save_availability(available, failed):
         db.executemany("INSERT OR REPLACE INTO availability VALUES (?, ?)", available.items())
 
 
+# --------------------------------------------------------------------------- #
+# Audience: who cares about a release (for the Discord bot)
+# --------------------------------------------------------------------------- #
+
+def seerr_users():
+    users, skip = [], 0
+    while True:
+        payload = api_get("user", {"take": 100, "skip": skip})
+        batch = payload.get("results", []) if isinstance(payload, dict) else []
+        users.extend(batch)
+        skip += len(batch)
+        total = (payload.get("pageInfo") or {}).get("results", 0)
+        if not batch or len(batch) < 100 or (total and skip >= total):
+            return users
+
+
+def seerr_watchlist(user_id):
+    keys, page = set(), 1
+    while page <= 10:
+        payload = api_get(f"user/{user_id}/watchlist", {"page": page})
+        for item in payload.get("results") or []:
+            if item.get("mediaType") in ("movie", "tv") and item.get("tmdbId"):
+                keys.add(f"{item['mediaType']}:{item['tmdbId']}")
+        if page >= int(payload.get("totalPages") or 1):
+            return keys
+        page += 1
+    return keys
+
+
+def jellyfin_user_items(user_id, params):
+    """/Items?userId= on Jellyfin 10.9+, /Users/{id}/Items on older servers."""
+    try:
+        return jellyfin_get("Items", {**params, "userId": user_id}).get("Items", [])
+    except requests.HTTPError as exc:
+        if getattr(exc.response, "status_code", None) not in (400, 404):
+            raise
+        return jellyfin_get(f"Users/{user_id}/Items", params).get("Items", [])
+
+
+def compute_audience(media_keys, requesters, library):
+    """media_key -> {person_key: {jellyfin_user_id, seerr_user_id, name, reasons}}."""
+    audience = {key: {} for key in media_keys}
+    people = {}  # person_key -> identity
+
+    def person(jellyfin_id=None, seerr_id=None, name=""):
+        jellyfin_id = norm_guid(jellyfin_id) or None
+        key = f"jf:{jellyfin_id}" if jellyfin_id else f"seerr:{seerr_id}"
+        entry = people.setdefault(key, {"jellyfin_user_id": jellyfin_id, "seerr_user_id": seerr_id, "name": name})
+        entry["seerr_user_id"] = entry["seerr_user_id"] or seerr_id
+        entry["name"] = entry["name"] or name
+        return key
+
+    def add(media_key, person_key, reason):
+        if media_key in audience:
+            audience[media_key].setdefault(person_key, set()).add(reason)
+
+    seerr_by_id = {}
+    for user in seerr_users():
+        seerr_by_id[int(user["id"])] = person(
+            user.get("jellyfinUserId"), int(user["id"]),
+            user.get("displayName") or user.get("jellyfinUsername") or user.get("username") or "")
+        try:
+            for media_key in seerr_watchlist(user["id"]) & set(media_keys):
+                add(media_key, seerr_by_id[int(user["id"])], "watchlist")
+        except (requests.RequestException, ValueError) as exc:
+            log.debug("Watchlist Seerr indisponible pour %s : %s", user["id"], exc)
+
+    for media_key, users in requesters.items():
+        for seerr_id, jellyfin_id in users.items():
+            key = seerr_by_id.get(seerr_id) or person(jellyfin_id, seerr_id)
+            add(media_key, key, "requested")
+
+    if jellyfin_enabled():
+        by_item = {norm_guid(item_id): media_key for media_key, item_id in library.items()}
+        since = (datetime.now(timezone.utc) - timedelta(days=WATCHING_DAYS)).isoformat()
+        users = jellyfin_get("Users", {})
+        for user in users if isinstance(users, list) else []:
+            if (user.get("Policy") or {}).get("IsDisabled"):
+                continue
+            key = person(user.get("Id"), None, user.get("Name") or "")
+            favorites = jellyfin_user_items(user["Id"], {
+                "Filters": "IsFavorite", "IncludeItemTypes": "Series,Movie", "Recursive": "true"})
+            for item in favorites:
+                if norm_guid(item.get("Id")) in by_item:
+                    add(by_item[norm_guid(item["Id"])], key, "favorite")
+            played = jellyfin_user_items(user["Id"], {
+                "Filters": "IsPlayed", "IncludeItemTypes": "Episode", "Recursive": "true",
+                "SortBy": "DatePlayed", "SortOrder": "Descending", "Limit": 300})
+            for item in played:
+                last = (item.get("UserData") or {}).get("LastPlayedDate") or ""
+                series = norm_guid(item.get("SeriesId"))
+                if series in by_item and last and last.replace("Z", "+00:00") >= since:
+                    add(by_item[series], key, "watching")
+
+    return {
+        media_key: {
+            person_key: {**people[person_key], "reasons": sorted(reasons)}
+            for person_key, reasons in persons.items()
+        }
+        for media_key, persons in audience.items() if persons
+    }
+
+
+def refresh_audience(requesters, library):
+    start = (local_today() - timedelta(days=ANNOUNCE_PAST_DAYS)).isoformat()
+    with db_connect() as db:
+        keys = [row["media_key"] for row in db.execute(
+            "SELECT DISTINCT media_key FROM events WHERE date >= ?", (start,))]
+    try:
+        audience = compute_audience(keys, requesters, library)
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        log.warning("Audience non recalculée, valeurs précédentes conservées : %s", exc)
+        return
+    with db_connect() as db:
+        db.execute("DELETE FROM audience")
+        db.executemany("INSERT INTO audience VALUES (?, ?, ?, ?, ?, ?)", [
+            (media_key, person_key, p["jellyfin_user_id"], p["seerr_user_id"], p["name"], json.dumps(p["reasons"]))
+            for media_key, persons in audience.items() for person_key, p in persons.items()
+        ])
+
+
 def missing_payload(events):
     lines = []
     for event in events[:30]:
@@ -780,7 +929,7 @@ def perform_sync():
         log.info("Synchronisation déjà en cours")
         return
     try:
-        candidates, library, jellyfin_ok = collect_candidates()
+        candidates, library, jellyfin_ok, requesters = collect_candidates()
         log.info("%s médias uniques détectés", len(candidates))
         now = datetime.now(timezone.utc)
         updated, failed, skipped = {}, [], 0
@@ -841,6 +990,8 @@ def perform_sync():
         warnings = list(failed)
         if not jellyfin_ok:
             warnings.append("jellyfin")
+        if BOT_API_TOKEN and jellyfin_ok:
+            refresh_audience(requesters, library)
         refresh_cache(warnings=warnings)
         if jellyfin_ok:
             try:
@@ -1013,9 +1164,59 @@ def api_events():
     payload.update(
         today=local_today().isoformat(),
         past_days=PAST_DAYS,
-        links={"seerr": SEERR_PUBLIC_URL, "jellyfin": JELLYFIN_PUBLIC_URL},
+        links={"seerr": SEERR_PUBLIC_URL, "jellyfin": JELLYFIN_PUBLIC_URL,
+               "discord_invite": DISCORD_INVITE_URL, "discord_link": DISCORD_LINK_URL},
     )
     return jsonify(payload)
+
+
+def event_links(event):
+    links = {"tmdb": f"https://www.themoviedb.org/{event['media_type']}/{event['tmdb_id']}"}
+    if SEERR_PUBLIC_URL:
+        links["seerr"] = media_link(event)
+    if JELLYFIN_PUBLIC_URL and event.get("jellyfin_id"):
+        links["jellyfin"] = f"{JELLYFIN_PUBLIC_URL}/web/#/details?id={event['jellyfin_id']}"
+    return links
+
+
+def load_audience():
+    with db_connect() as db:
+        rows = db.execute(
+            "SELECT media_key, jellyfin_user_id, seerr_user_id, name, reasons FROM audience").fetchall()
+    audience = {}
+    for row in rows:
+        audience.setdefault(row["media_key"], []).append({
+            "jellyfin_user_id": row["jellyfin_user_id"], "seerr_user_id": row["seerr_user_id"],
+            "name": row["name"], "reasons": json.loads(row["reasons"]),
+        })
+    return audience
+
+
+@app.route("/api/announcements")
+def api_announcements():
+    """Private feed for the Raidtech Discord bot: recent releases with who to notify."""
+    if not BOT_API_TOKEN:
+        return jsonify({"error": "BOT_API_TOKEN non configuré"}), 404
+    supplied = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+    if not hmac.compare_digest(supplied.encode(), BOT_API_TOKEN.encode()):
+        return jsonify({"error": "unauthorized"}), 401
+    today = local_today()
+    start = (today - timedelta(days=ANNOUNCE_PAST_DAYS)).isoformat()
+    end = (today + timedelta(days=1)).isoformat()
+    with LOCK:
+        events = [dict(e) for e in CACHE["events"] if start <= e["date"] <= end]
+        last_sync = CACHE["last_sync"]
+    audience = load_audience()
+    for event in events:
+        event["links"] = event_links(event)
+        event["audience"] = audience.get(f"{event['media_type']}:{event['tmdb_id']}", [])
+    return jsonify({
+        "today": today.isoformat(),
+        "last_sync": last_sync,
+        "calendar_url": CALENDAR_PUBLIC_URL or request.host_url.rstrip("/"),
+        "link_url": DISCORD_LINK_URL,
+        "events": events,
+    })
 
 
 @app.route("/calendar.ics")

@@ -62,6 +62,20 @@ button:focus-visible, .button:focus-visible { outline: 2px solid var(--accent-te
 .accent, button.active { background: var(--accent); border-color: var(--accent); }
 .ghost { background: transparent; }
 
+/* ------------------------------------------------------------ discord */
+
+.discord-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  background: linear-gradient(90deg, rgba(88, 101, 242, .18), rgba(88, 101, 242, .06));
+  border: 1px solid rgba(88, 101, 242, .45); border-radius: var(--radius);
+  padding: 12px 14px; margin-bottom: 16px;
+}
+.discord-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 320px; }
+.discord-text span { color: var(--soft); font-size: 13px; }
+.discord-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.button.discord { background: #5865f2; border-color: #5865f2; }
+button.icon { padding: 6px 10px; }
+
 /* ------------------------------------------------------------ subscribe */
 
 .subscribe {

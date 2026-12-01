@@ -46,11 +46,17 @@ class FakeSeerr:
         self.requests = []
         self.media = {}
         self.seasons = {}
+        self.users = []
+        self.watchlists = {}
 
     def __call__(self, path, params=None):
         self.calls.append((path, (params or {}).get("language")))
         if path == "request":
             return {"results": self.requests, "pageInfo": {"results": len(self.requests)}}
+        if path == "user":
+            return {"results": self.users, "pageInfo": {"results": len(self.users)}}
+        if path.startswith("user/") and path.endswith("/watchlist"):
+            return {"page": 1, "totalPages": 1, "results": self.watchlists.get(int(path.split("/")[1]), [])}
         parts = path.split("/")
         if len(parts) == 2:
             key = (parts[0], parts[1])
@@ -154,7 +160,7 @@ def test_tv_events_keep_recent_past_and_fill_generic_names(seerr):
 def test_seerr_request_seasons_given_as_objects(seerr):
     seerr.requests = [{"type": "tv", "media": {"mediaType": "tv", "tmdbId": 5},
                        "seasons": [{"id": 1, "seasonNumber": 2}, {"id": 2, "seasonNumber": 3}]}]
-    candidates, _, ok = rc.collect_candidates()
+    candidates, _, ok, _ = rc.collect_candidates()
     assert ok
     assert candidates[("tv", "5")] == {"seasons": {2, 3}, "all_seasons": False}
 
@@ -258,6 +264,77 @@ def test_failed_episode_check_keeps_previous_availability(monkeypatch, seerr):
     events = {e["id"]: e for e in rc.CACHE["events"]}
     assert events["tv-20-s1-e1"]["available"] is True
     assert events["tv-20-s1-e1"]["missing"] is False
+
+
+def setup_audience(monkeypatch, seerr):
+    setup_library(monkeypatch, seerr)
+    monkeypatch.setattr(rc, "BOT_API_TOKEN", "s3cret")
+    monkeypatch.setattr(rc, "JELLYFIN_PUBLIC_URL", "https://jf.test")
+    seerr.requests[0]["requestedBy"] = {"id": 1, "jellyfinUserId": "AAAA-1111"}
+    seerr.users = [
+        {"id": 1, "displayName": "Alice", "jellyfinUserId": "aaaa-1111"},
+        {"id": 2, "displayName": "Bob", "jellyfinUserId": None},
+    ]
+    seerr.watchlists = {2: [{"mediaType": "tv", "tmdbId": 20}]}
+    library_jellyfin = rc.jellyfin_get
+    recent = (rc.datetime.now(rc.timezone.utc) - timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    old = (rc.datetime.now(rc.timezone.utc) - timedelta(days=200)).isoformat().replace("+00:00", "Z")
+
+    def jellyfin(path, params=None):
+        params = params or {}
+        if path == "Users":
+            return [{"Id": "aaaa1111", "Name": "alice"}, {"Id": "cccc3333", "Name": "carol"},
+                    {"Id": "dddd4444", "Name": "dave"}, {"Id": "eeee", "Name": "off", "Policy": {"IsDisabled": True}}]
+        if path == "Items" and "userId" in params:
+            user, filters = params["userId"], params["Filters"]
+            if user == "cccc3333" and filters == "IsFavorite":
+                return {"Items": [{"Id": "jf-series"}]}
+            if user == "dddd4444" and filters == "IsPlayed":
+                return {"Items": [{"SeriesId": "jf-series", "UserData": {"LastPlayedDate": recent}}]}
+            if user == "aaaa1111" and filters == "IsPlayed":
+                return {"Items": [{"SeriesId": "jf-series", "UserData": {"LastPlayedDate": old}}]}
+            return {"Items": []}
+        return library_jellyfin(path, params)
+
+    monkeypatch.setattr(rc, "jellyfin_get", jellyfin)
+
+
+def test_audience_and_announcements(monkeypatch, seerr):
+    setup_audience(monkeypatch, seerr)
+    rc.perform_sync()
+    client = rc.app.test_client()
+    assert client.get("/api/announcements").status_code == 401
+    assert client.get("/api/announcements", headers={"Authorization": "Bearer nope"}).status_code == 401
+    data = client.get("/api/announcements", headers={"Authorization": "Bearer s3cret"}).json
+    events = {e["id"]: e for e in data["events"]}
+    assert "movie-30-0" not in events  # 12 days ahead, outside the window
+    assert "tv-20-s1-e1" not in events  # 10 days ago, outside the window
+    episode = events["tv-20-s1-e2"]
+    assert episode["missing"] is True
+    assert episode["links"]["jellyfin"].endswith("id=jf-series")  # series page until the episode lands
+    who = {(p["name"], tuple(p["reasons"])) for p in episode["audience"]}
+    assert who == {("Bob", ("watchlist",)), ("carol", ("favorite",)), ("dave", ("watching",))}
+    bob = next(p for p in episode["audience"] if p["name"] == "Bob")
+    assert bob == {"jellyfin_user_id": None, "seerr_user_id": 2, "name": "Bob", "reasons": ["watchlist"]}
+
+
+def test_requesters_are_merged_with_their_jellyfin_account(monkeypatch, seerr):
+    setup_audience(monkeypatch, seerr)
+    audience = rc.compute_audience(["movie:30"], {"movie:30": {1: "aaaa1111"}}, {"tv:20": "jf-series"})
+    assert list(audience["movie:30"].values()) == [{
+        "jellyfin_user_id": "aaaa1111", "seerr_user_id": 1, "name": "Alice", "reasons": ["requested"]}]
+
+
+def test_announcements_disabled_without_token():
+    assert rc.app.test_client().get("/api/announcements").status_code == 404
+
+
+def test_discord_links_exposed(monkeypatch):
+    monkeypatch.setattr(rc, "DISCORD_INVITE_URL", "https://discord.gg/x")
+    monkeypatch.setattr(rc, "DISCORD_LINK_URL", "https://jf.test/web/#/mypreferencesmenu")
+    links = rc.app.test_client().get("/api/events").json["links"]
+    assert links["discord_invite"] == "https://discord.gg/x"
+    assert links["discord_link"].endswith("mypreferencesmenu")
 
 
 def test_jellyfin_outage_does_not_wipe_library_events(monkeypatch, seerr):

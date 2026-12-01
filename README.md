@@ -60,6 +60,11 @@ Your `.env` file and the `data/` directory are local and must not be committed.
 | `JELLYFIN_PUBLIC_URL` | No | `JELLYFIN_URL` | Jellyfin URL used for links opened in the browser |
 | `DISCORD_WEBHOOK_URL` | No | | Enables the daily digest and the missing-release alerts |
 | `MISSING_AFTER_DAYS` | No | `2` | Days after release before an item absent from Jellyfin is flagged |
+| `DISCORD_INVITE_URL` | No | | Shows a "Rejoindre le Discord" button |
+| `DISCORD_LINK_URL` | No | `JELLYFIN_PUBLIC_URL/web/#/mypreferencesmenu` | Where people link Discord to Jellyfin (Raidtech RPC panel, which chains into JellyfinSecurity) |
+| `BOT_API_TOKEN` | No | | Enables `/api/announcements` for the Raidtech Discord bot (send as `Authorization: Bearer …`) |
+| `CALENDAR_PUBLIC_URL` | No | request host | Public calendar URL given to the bot |
+| `WATCHING_DAYS` | No | `60` | A user who played an episode within this many days "watches" the series |
 | `DIGEST_HOUR` | No | `9` | Hour (local time) the digest is sent, within a 3-hour window |
 | `TZ` | No | `Europe/Paris` | Time zone used to decide what "today" is |
 | `PAST_DAYS` | No | `45` | How many past days stay visible |
@@ -82,6 +87,7 @@ Your `.env` file and the `data/` directory are local and must not be committed.
 | `/api/events` | Events, last sync time, sync errors and public links (JSON) |
 | `/calendar.ics` | iCalendar feed (`?type=movie` or `?type=tv` to filter) |
 | `/health` | Status JSON. HTTP 503 when not configured or when the last sync is too old |
+| `/api/announcements` | Private (bearer token). Releases of the last 7 days and tomorrow, with links and the people concerned: Seerr requesters and watchlists, Jellyfin favorites and recent viewers |
 
 ## Persistent data and backups
 

@@ -15,6 +15,8 @@ log = app.logger
 
 SEERR_URL = os.environ.get("SEERR_URL", "").rstrip("/")
 SEERR_API_KEY = os.environ.get("SEERR_API_KEY", "")
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
+TMDB_BASE_URL = "https://api.themoviedb.org/3"
 JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "").rstrip("/")
 JELLYFIN_API_KEY = os.environ.get("JELLYFIN_API_KEY", "")
 SYNC_SECONDS = max(300, int(os.environ.get("SYNC_SECONDS", "3600")))
@@ -91,6 +93,64 @@ def api_get(path, params=None):
     )
     response.raise_for_status()
     return response.json()
+
+def tmdb_api_get(path, params=None):
+    if not TMDB_API_KEY:
+        raise RuntimeError("TMDB_API_KEY manquante")
+    query = dict(params or {})
+    headers = {}
+    # TMDB v4 Read Access Tokens are JWTs; v3 API keys are sent as api_key.
+    if TMDB_API_KEY.count(".") == 2:
+        headers["Authorization"] = f"Bearer {TMDB_API_KEY}"
+    else:
+        query["api_key"] = TMDB_API_KEY
+    response = requests.get(
+        f"{TMDB_BASE_URL}/{path.lstrip('/')}",
+        headers=headers, params=query, timeout=30,
+    )
+    # Ne jamais laisser requests inclure l'URL complète dans les erreurs :
+    # avec une clé v3, celle-ci se trouve dans la query string.
+    if not response.ok:
+        raise requests.HTTPError(
+            f"TMDB a répondu HTTP {response.status_code} pour {path}",
+            response=response,
+        )
+    return response.json()
+
+
+def normalize_tmdb_episode(episode):
+    return {
+        **episode,
+        "airDate": episode.get("air_date"),
+        "seasonNumber": episode.get("season_number"),
+        "episodeNumber": episode.get("episode_number"),
+    }
+
+
+def normalize_tmdb_details(kind, details):
+    normalized = {
+        **details,
+        "posterPath": details.get("poster_path"),
+        "overview": details.get("overview") or "",
+    }
+    if kind == "movie":
+        normalized.update({
+            "title": details.get("title"),
+            "releaseDate": details.get("release_date"),
+        })
+    else:
+        normalized.update({
+            "name": details.get("name"),
+            "seasons": [
+                {**season, "seasonNumber": season.get("season_number")}
+                for season in details.get("seasons", [])
+            ],
+            "nextEpisodeToAir": (
+                normalize_tmdb_episode(details["next_episode_to_air"])
+                if isinstance(details.get("next_episode_to_air"), dict) else None
+            ),
+        })
+    return normalized
 
 
 def as_date(value):
@@ -170,7 +230,7 @@ def get_media_details(kind, tmdb_id):
         return json.loads(row["details_json"])
 
     try:
-        details = api_get(f"{kind}/{tmdb_id}", {"language": "fr-FR"})
+        details = normalize_tmdb_details(kind, tmdb_api_get(f"{kind}/{tmdb_id}", {"language": "fr-FR"}))
         with db_connect() as db:
             db.execute("""
                 INSERT INTO media_cache VALUES (?, ?, ?, ?)
@@ -178,6 +238,23 @@ def get_media_details(kind, tmdb_id):
                 details_json=excluded.details_json, fetched_at=excluded.fetched_at
             """, (kind, str(tmdb_id), json.dumps(details, ensure_ascii=False), iso_now()))
         return details
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 404:
+            if row:
+                log.warning(
+                    "TMDB ne trouve plus %s/%s : conservation du cache existant",
+                    kind, tmdb_id,
+                )
+                return json.loads(row["details_json"])
+            log.warning(
+                "Média ignoré : TMDB ne trouve pas %s/%s (HTTP 404)",
+                kind, tmdb_id,
+            )
+            return {}
+        if row:
+            log.warning("Utilisation du cache TMDB périmé pour %s/%s", kind, tmdb_id)
+            return json.loads(row["details_json"])
+        raise
     except requests.RequestException:
         if row:
             log.warning("Utilisation du cache TMDB périmé pour %s/%s", kind, tmdb_id)
@@ -194,8 +271,8 @@ def get_season_episodes(tmdb_id, season_number):
     if row and cache_is_fresh(row["fetched_at"], SEASON_CACHE_HOURS):
         return json.loads(row["episodes_json"])
     try:
-        payload = api_get(f"tv/{tmdb_id}/season/{season_number}", {"language": "fr-FR"})
-        episodes = payload.get("episodes") or []
+        payload = tmdb_api_get(f"tv/{tmdb_id}/season/{season_number}", {"language": "fr-FR"})
+        episodes = [normalize_tmdb_episode(ep) for ep in (payload.get("episodes") or [])]
         with db_connect() as db:
             db.execute("""
                 INSERT INTO season_cache VALUES (?, ?, ?, ?)
@@ -204,6 +281,24 @@ def get_season_episodes(tmdb_id, season_number):
             """, (str(tmdb_id), int(season_number),
                   json.dumps(episodes, ensure_ascii=False), iso_now()))
         return episodes
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 404:
+            if row:
+                log.warning(
+                    "TMDB ne trouve plus la saison %s de %s : conservation du cache",
+                    season_number, tmdb_id,
+                )
+                return json.loads(row["episodes_json"])
+            log.warning(
+                "Saison %s ignorée : TMDB ne la trouve pas pour la série %s (HTTP 404)",
+                season_number, tmdb_id,
+            )
+            return []
+        if row:
+            log.warning("Utilisation du cache périmé pour la saison %s de %s",
+                        season_number, tmdb_id)
+            return json.loads(row["episodes_json"])
+        raise
     except requests.RequestException:
         if row:
             log.warning("Utilisation du cache périmé pour la saison %s de %s",
@@ -425,7 +520,7 @@ def api_events():
 def health():
     return jsonify({
         "ok": True,
-        "configured": bool(SEERR_API_KEY and SEERR_URL),
+        "configured": bool(SEERR_API_KEY and SEERR_URL and TMDB_API_KEY),
         "database": os.path.exists(DB_PATH),
     })
 

@@ -13,6 +13,8 @@ It reads requests from Seerr, optionally reads the Jellyfin library, fetches met
 - **iCalendar feed** at `/calendar.ics` (also `?type=movie` / `?type=tv`) to subscribe from a phone, Google Calendar, Outlook or Thunderbird.
 - **Movie dates that matter for a media server**: theatrical and digital (VOD / streaming) release dates for your region.
 - **Optional daily Discord digest** of today's releases.
+- **Discord banner** on the page, with a button to link a Discord account and another to join the server.
+- **Feed for the [Raidtech Discord bot](https://github.com/raidoudou/raidtech-discord-bot)**, which announces releases in a channel and pings the people who follow them (see [Discord integration](#discord-integration)).
 - French metadata, with the English episode title used when TMDB only has a generic French one ("Épisode 12").
 - Efficient sync: only the current and recent seasons are fetched, ended series and old library movies are skipped, and media with nothing upcoming are re-checked less often.
 - Survives upstream outages: cached metadata is reused, and a Jellyfin outage never wipes library series from the calendar.
@@ -89,6 +91,27 @@ Your `.env` file and the `data/` directory are local and must not be committed.
 | `/health` | Status JSON. HTTP 503 when not configured or when the last sync is too old |
 | `/api/announcements` | Private (bearer token). Releases of the last 7 days and tomorrow, with links and the people concerned: Seerr requesters and watchlists, Jellyfin favorites and recent viewers |
 
+## Discord integration
+
+Two independent features:
+
+- **Webhook** (`DISCORD_WEBHOOK_URL`): the daily digest and the missing-release alerts, sent by the calendar itself.
+- **Bot announcements** (`BOT_API_TOKEN`): the calendar only serves `/api/announcements`; the [Raidtech Discord bot](https://github.com/raidoudou/raidtech-discord-bot) polls it, posts one message per release and edits it as the release moves from pending to available in Jellyfin (or missing). When it becomes available, the bot pings the people concerned:
+
+  | Reason | Source |
+  |---|---|
+  | Requested it | Seerr requests |
+  | In their watchlist | Seerr watchlist |
+  | In their favorites | Jellyfin favorites |
+  | Watching the series | An episode played within `WATCHING_DAYS` |
+
+  Jellyfin and Seerr users are matched to Discord accounts by the bot, through the same link used by JellyfinSecurity and Raidtech RPC (Discord → Authentik → Jellyfin). One link gives Discord sign-in on Jellyfin, mentions and Rich Presence.
+
+Setup: generate a random token (e.g. `openssl rand -base64 32`), set it as `BOT_API_TOKEN` here and as `CALENDAR_API_TOKEN` in the bot. `/api/announcements` answers 404 while no token is set and 401 for a wrong token.
+
+> [!NOTE]
+> The provided `compose.yaml` lists every variable under `environment:`. If you write your own compose file (e.g. in Dockge) without `env_file`, a variable that is only in `.env` never reaches the container: add it under `environment:` too, e.g. `BOT_API_TOKEN: ${BOT_API_TOKEN:-}`.
+
 ## Persistent data and backups
 
 Docker Compose mounts `./data` to `/app/data`. The SQLite database lives there. It only holds caches: deleting it is safe, the next sync rebuilds it. When the schema changes, the app rebuilds it automatically.
@@ -103,6 +126,8 @@ The interface can be published through any reverse proxy, and embedded in Jellyf
 - **"Synchro partielle" in the header:** hover it to see which media failed; details are in the logs.
 - **Jellyfin series or badges missing:** verify the Jellyfin URL, the API key, and that the media have TMDB provider IDs.
 - **Wrong day highlighted:** set `TZ` to your time zone.
+- **Discord button missing, or the bot gets 404:** `DISCORD_INVITE_URL` / `BOT_API_TOKEN` do not reach the container. Check the compose `environment:` section (see the note above) and redeploy.
+- **Page looks broken behind Cloudflare:** asset URLs are versioned (`?v=`) and `/` is sent with `Cache-Control: no-cache`; purge the cache once if an old copy of `/` is still served.
 
 ## Development
 

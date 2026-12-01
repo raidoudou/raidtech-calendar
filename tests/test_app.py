@@ -254,7 +254,12 @@ def test_health_reports_stale_sync(monkeypatch):
 
 def test_pages_render():
     client = rc.app.test_client()
-    assert client.get("/").status_code == 200
+    page = client.get("/")
+    assert page.status_code == 200
+    assert page.headers["Cache-Control"] == "no-cache"
+    html = page.get_data(as_text=True)
+    assert f"/static/app.js?v={rc.ASSET_VERSION}" in html
+    assert f"/static/style.css?v={rc.ASSET_VERSION}" in html
     data = client.get("/api/events").json
     assert data["links"]["seerr"] == "http://seerr.test"
     assert data["today"] == TODAY.isoformat()

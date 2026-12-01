@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -903,9 +904,25 @@ def build_ics(events, last_sync):
 # HTTP routes
 # --------------------------------------------------------------------------- #
 
+def compute_asset_version():
+    digest = hashlib.sha256()
+    static_dir = os.path.join(app.root_path, "static")
+    for name in sorted(os.listdir(static_dir)):
+        with open(os.path.join(static_dir, name), "rb") as handle:
+            digest.update(handle.read())
+    return digest.hexdigest()[:10]
+
+
+ASSET_VERSION = compute_asset_version()
+
+
 @app.route("/")
 def index():
-    return render_template("index.html")
+    response = app.make_response(render_template("index.html", v=ASSET_VERSION))
+    # The page itself must never be cached by a CDN or the browser: it carries
+    # the versioned asset URLs, which can then be cached for as long as needed.
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 @app.route("/api/events")

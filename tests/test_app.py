@@ -1,0 +1,273 @@
+import os
+import sys
+from datetime import date, timedelta
+
+import pytest
+import requests
+
+os.environ["RAIDTECH_NO_BOOTSTRAP"] = "1"
+os.environ.setdefault("SEERR_URL", "http://seerr.test")
+os.environ.setdefault("SEERR_API_KEY", "test-key")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import app as rc  # noqa: E402
+
+TODAY = date(2026, 12, 1)
+
+
+def d(offset):
+    return (TODAY + timedelta(days=offset)).isoformat()
+
+
+@pytest.fixture(autouse=True)
+def fresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(rc, "DB_PATH", str(tmp_path / "test.sqlite3"))
+    monkeypatch.setattr(rc, "local_today", lambda: TODAY)
+    monkeypatch.setattr(rc, "TMDB_API_KEY", "")
+    monkeypatch.setattr(rc, "JELLYFIN_URL", "")
+    monkeypatch.setattr(rc, "JELLYFIN_API_KEY", "")
+    monkeypatch.setattr(rc, "SEERR_PUBLIC_URL", "http://seerr.test")
+    rc.init_db()
+    rc.CACHE.update(events=[], last_sync=None, error=None, warnings=[])
+    yield
+
+
+def http_error(status):
+    response = requests.Response()
+    response.status_code = status
+    return requests.HTTPError(f"HTTP {status}", response=response)
+
+
+class FakeSeerr:
+    """Seerr API double, serving camelCase metadata like the real thing."""
+
+    def __init__(self):
+        self.calls = []
+        self.requests = []
+        self.media = {}
+        self.seasons = {}
+
+    def __call__(self, path, params=None):
+        self.calls.append((path, (params or {}).get("language")))
+        if path == "request":
+            return {"results": self.requests, "pageInfo": {"results": len(self.requests)}}
+        parts = path.split("/")
+        if len(parts) == 2:
+            key = (parts[0], parts[1])
+            if key not in self.media:
+                raise http_error(404)
+            return self.media[key]
+        if len(parts) == 4 and parts[2] == "season":
+            language = (params or {}).get("language")
+            return {"episodes": self.seasons[(parts[1], int(parts[3]), language)]}
+        raise AssertionError(path)
+
+
+def episode(season, number, air, name=None):
+    return {"seasonNumber": season, "episodeNumber": number, "airDate": air,
+            "name": name or f"Episode title {number}", "overview": ""}
+
+
+@pytest.fixture
+def seerr(monkeypatch):
+    fake = FakeSeerr()
+    monkeypatch.setattr(rc, "api_get", fake)
+    return fake
+
+
+# ------------------------------------------------------------------ normalisation
+
+def test_tmdb_and_seerr_shapes_match():
+    tmdb = {"name": "Show", "poster_path": "/p.jpg", "status": "Returning Series",
+            "seasons": [{"season_number": 1, "air_date": "2026-01-01"}],
+            "next_episode_to_air": {"season_number": 1, "episode_number": 3, "air_date": "2026-12-05", "name": "x"}}
+    seerr = {"name": "Show", "posterPath": "/p.jpg", "status": "Returning Series",
+             "seasons": [{"seasonNumber": 1, "airDate": "2026-01-01"}],
+             "nextEpisodeToAir": {"seasonNumber": 1, "episodeNumber": 3, "airDate": "2026-12-05", "name": "x"}}
+    assert rc.normalize_details("tv", tmdb) == rc.normalize_details("tv", seerr)
+
+
+def test_long_running_show_only_fetches_recent_seasons():
+    details = rc.normalize_details("tv", {
+        "name": "Simpsons", "status": "Returning Series",
+        "seasons": [{"seasonNumber": n, "airDate": f"{1989 + n}-09-01"} for n in range(0, 38)]
+                   + [{"seasonNumber": 38, "airDate": "2026-09-28"}],
+    })
+    assert rc.relevant_seasons(details, {"all_seasons": True, "seasons": set()}, rc.window_start()) == [38]
+
+
+def test_ended_show_is_skipped():
+    details = rc.normalize_details("tv", {
+        "name": "Old", "status": "Ended", "lastAirDate": "2019-05-19",
+        "seasons": [{"seasonNumber": 1, "airDate": "2011-04-17"}],
+    })
+    assert rc.relevant_seasons(details, {"all_seasons": True, "seasons": set()}, rc.window_start()) == []
+
+
+def test_requested_seasons_restrict_selection():
+    details = rc.normalize_details("tv", {
+        "name": "S", "seasons": [{"seasonNumber": 1, "airDate": d(-500)}, {"seasonNumber": 2, "airDate": d(10)}],
+    })
+    assert rc.relevant_seasons(details, {"all_seasons": False, "seasons": {1}}, rc.window_start()) == []
+    assert rc.relevant_seasons(details, {"all_seasons": False, "seasons": {2}}, rc.window_start()) == [2]
+
+
+# ------------------------------------------------------------------ movies
+
+def test_movie_cinema_and_digital_dates_for_region():
+    details = rc.normalize_details("movie", {"title": "M", "releaseDate": d(-20), "releases": {"results": [
+        {"iso_3166_1": "US", "release_dates": [{"type": 3, "release_date": d(-20)}, {"type": 4, "release_date": d(25)}]},
+        {"iso_3166_1": "FR", "release_dates": [{"type": 3, "release_date": d(5)}]},
+    ]}})
+    assert rc.movie_release_events(details) == [
+        (d(5), "Cinéma", "Sortie au cinéma"),
+        (d(25), "Numérique", "Sortie numérique (VOD / streaming)"),
+    ]
+
+
+def test_streaming_only_movie_has_single_event():
+    details = rc.normalize_details("movie", {"title": "M", "release_dates": {"results": [
+        {"iso_3166_1": "FR", "release_dates": [{"type": 4, "release_date": d(3) + "T00:00:00.000Z"}]},
+    ]}})
+    assert rc.movie_release_events(details) == [(d(3), "Streaming", "Sortie en streaming / VOD")]
+
+
+# ------------------------------------------------------------------ tv events
+
+def test_tv_events_keep_recent_past_and_fill_generic_names(seerr):
+    seerr.media[("tv", "10")] = {"name": "Anime", "posterPath": "/a.jpg", "status": "Returning Series",
+                                 "seasons": [{"seasonNumber": 1, "airDate": d(-60)}]}
+    seerr.seasons[("10", 1, "fr-FR")] = [
+        episode(1, 1, d(-60), "Épisode 1"), episode(1, 2, d(-3), "Épisode 2"), episode(1, 3, d(4), "Le titre FR"),
+    ]
+    seerr.seasons[("10", 1, "en-US")] = [
+        episode(1, 1, d(-60), "Pilot"), episode(1, 2, d(-3), "The Second"), episode(1, 3, d(4), "EN title"),
+    ]
+    events, idle = rc.build_events("tv", "10", {"all_seasons": True, "seasons": set()})
+    assert not idle
+    assert [(e["short"], e["subtitle"]) for e in events] == [
+        ("S01E02", "S01E02 · The Second"),
+        ("S01E03", "S01E03 · Le titre FR"),
+    ]
+
+
+def test_seerr_request_seasons_given_as_objects(seerr):
+    seerr.requests = [{"type": "tv", "media": {"mediaType": "tv", "tmdbId": 5},
+                       "seasons": [{"id": 1, "seasonNumber": 2}, {"id": 2, "seasonNumber": 3}]}]
+    candidates, _, ok = rc.collect_candidates()
+    assert ok
+    assert candidates[("tv", "5")] == {"seasons": {2, 3}, "all_seasons": False}
+
+
+# ------------------------------------------------------------------ full sync
+
+def setup_library(monkeypatch, seerr, jellyfin_down=False):
+    monkeypatch.setattr(rc, "JELLYFIN_URL", "http://jf.test")
+    monkeypatch.setattr(rc, "JELLYFIN_API_KEY", "jf")
+    seerr.media[("tv", "20")] = {"name": "Library Show", "status": "Returning Series",
+                                 "seasons": [{"seasonNumber": 1, "airDate": d(-10)}]}
+    seerr.seasons[("20", 1, "fr-FR")] = [episode(1, 1, d(-10)), episode(1, 2, d(-3)), episode(1, 3, d(4))]
+    seerr.media[("movie", "30")] = {"title": "Requested Movie", "releaseDate": d(12)}
+    seerr.requests = [{"type": "movie", "media": {"mediaType": "movie", "tmdbId": 30}},
+                      {"type": "movie", "media": {"mediaType": "movie", "tmdbId": 404}}]
+
+    def jellyfin(path, params=None):
+        if jellyfin_down:
+            raise requests.ConnectionError("down")
+        if path == "Items":
+            return {"TotalRecordCount": 2, "Items": [
+                {"Type": "Series", "Id": "jf-series", "ProviderIds": {"Tmdb": "20"}},
+                {"Type": "Movie", "Id": "jf-old", "ProviderIds": {"Tmdb": "99"}, "PremiereDate": "1999-01-01T00:00:00Z"},
+            ]}
+        if path == "Shows/jf-series/Episodes":
+            return {"Items": [
+                {"Id": "ep1", "ParentIndexNumber": 1, "IndexNumber": 1, "LocationType": "FileSystem"},
+                {"Id": "ep2", "ParentIndexNumber": 1, "IndexNumber": 2, "LocationType": "Virtual"},
+            ]}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(rc, "jellyfin_get", jellyfin)
+
+
+def test_full_sync_with_availability(monkeypatch, seerr):
+    setup_library(monkeypatch, seerr)
+    rc.perform_sync()
+    events = {e["id"]: e for e in rc.CACHE["events"]}
+    assert set(events) == {"tv-20-s1-e1", "tv-20-s1-e2", "tv-20-s1-e3", "movie-30-0"}
+    assert events["tv-20-s1-e1"]["available"] is True
+    assert events["tv-20-s1-e1"]["jellyfin_id"] == "ep1"
+    assert events["tv-20-s1-e2"]["available"] is False  # virtual = missing
+    assert events["tv-20-s1-e2"]["jellyfin_id"] == "jf-series"
+    assert events["movie-30-0"]["jellyfin_id"] is None
+    assert rc.CACHE["warnings"] == []  # 404 is not an error
+    # old library movie never hits the metadata API
+    assert not any(path == "movie/99" for path, _ in seerr.calls)
+
+    # second sync: nothing is due, no metadata calls
+    seerr.calls.clear()
+    rc.perform_sync()
+    assert [path for path, _ in seerr.calls] == ["request"]
+
+
+def test_jellyfin_outage_does_not_wipe_library_events(monkeypatch, seerr):
+    setup_library(monkeypatch, seerr)
+    rc.perform_sync()
+    before = {e["id"] for e in rc.CACHE["events"]}
+    setup_library(monkeypatch, seerr, jellyfin_down=True)
+    with rc.db_connect() as db:
+        db.execute("UPDATE media_sync SET next_check='2000-01-01T00:00:00+00:00'")
+    rc.perform_sync()
+    assert {e["id"] for e in rc.CACHE["events"]} == before
+    assert rc.CACHE["warnings"] == ["jellyfin"]
+
+
+# ------------------------------------------------------------------ http
+
+def test_ics_feed_is_valid(monkeypatch, seerr):
+    setup_library(monkeypatch, seerr)
+    rc.perform_sync()
+    client = rc.app.test_client()
+    body = client.get("/calendar.ics").get_data(as_text=True)
+    assert body.startswith("BEGIN:VCALENDAR\r\n") and body.endswith("END:VCALENDAR\r\n")
+    assert body.count("BEGIN:VEVENT") == 4
+    assert "DTSTART;VALUE=DATE:" + d(12).replace("-", "") in body
+    assert all(len(line.encode()) <= 75 for line in body.split("\r\n"))
+    movies = client.get("/calendar.ics?type=movie").get_data(as_text=True)
+    assert movies.count("BEGIN:VEVENT") == 1
+
+
+def test_ics_escaping_and_folding():
+    assert rc.ics_escape("a,b;c\nd\\") == "a\\,b\\;c\\nd\\\\"
+    folded = rc.ics_fold("SUMMARY:" + "é" * 80)
+    assert all(len(part.encode()) <= 75 for part in folded.split("\r\n"))
+    assert folded.replace("\r\n ", "") == "SUMMARY:" + "é" * 80
+
+
+def test_health_reports_stale_sync(monkeypatch):
+    client = rc.app.test_client()
+    monkeypatch.setattr(rc, "STARTED_AT", 0)
+    assert client.get("/health").status_code == 503
+    rc.CACHE["last_sync"] = rc.iso_now()
+    response = client.get("/health")
+    assert response.status_code == 200 and response.json["ok"] is True
+
+
+def test_pages_render():
+    client = rc.app.test_client()
+    assert client.get("/").status_code == 200
+    data = client.get("/api/events").json
+    assert data["links"]["seerr"] == "http://seerr.test"
+    assert data["today"] == TODAY.isoformat()
+
+
+def test_digest_payload_and_window(monkeypatch):
+    monkeypatch.setattr(rc, "DISCORD_WEBHOOK_URL", "https://discord.test/hook")
+    sent = []
+    monkeypatch.setattr(rc.requests, "post", lambda url, json, timeout: sent.append(json) or type(
+        "R", (), {"raise_for_status": lambda self: None})())
+    rc.CACHE["events"] = [{"date": rc.local_now().date().isoformat(), "kind": "tv", "title": "Show",
+                           "short": "S01E01", "subtitle": "S01E01 · Pilot", "available": True}]
+    monkeypatch.setattr(rc, "DIGEST_HOUR", rc.local_now().hour)
+    assert rc.maybe_send_digest() is True
+    assert "**Show** — S01E01 · Pilot ✅" in sent[0]["embeds"][0]["description"]
+    assert rc.maybe_send_digest() is False  # once a day

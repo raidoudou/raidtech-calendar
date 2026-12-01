@@ -1,11 +1,76 @@
 <!doctype html>
-<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Raidtech Calendar</title><link rel="stylesheet" href="/static/style.css"></head>
-<body><main class="shell">
-<header><div><div class="eyebrow">RAIDTECH · JELLYFIN</div><h1>Calendrier des sorties</h1><p>Films et épisodes des médias demandés sur Seerr</p></div><div class="status" id="status">Chargement…</div></header>
-<section class="toolbar"><button id="prev">‹</button><h2 id="month"></h2><button id="next">›</button><button id="today" class="today">Aujourd'hui</button><span class="spacer"></span><button class="filter active" data-filter="all">Tout</button><button class="filter" data-filter="movie">Films</button><button class="filter" data-filter="tv">Séries</button></section>
-<section class="calendar"><div class="weekdays"><span>Lun</span><span>Mar</span><span>Mer</span><span>Jeu</span><span>Ven</span><span>Sam</span><span>Dim</span></div><div id="days" class="days"></div></section>
-<section class="legend"><span><i class="dot movie"></i> Film</span><span><i class="dot tv"></i> Épisode</span><span id="updated"></span></section>
-<section id="details" class="details"><h3>À venir</h3><p>Sélectionne un événement dans le calendrier pour voir ses détails.</p></section>
-<footer>Les dates proviennent des métadonnées TMDB associées aux demandes Seerr. Elles peuvent évoluer.</footer>
-</main><script src="/static/app.js"></script></body></html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Raidtech Calendar</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='5' width='26' height='24' rx='5' fill='%23426da9'/%3E%3Crect x='3' y='5' width='26' height='7' rx='3' fill='%23e5a65a'/%3E%3Ccircle cx='11' cy='19' r='2.5' fill='%23fff'/%3E%3Ccircle cx='21' cy='19' r='2.5' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<main class="shell">
+  <header class="top">
+    <div>
+      <div class="eyebrow">RAIDTECH · JELLYFIN</div>
+      <h1>Calendrier des sorties</h1>
+      <p class="lede">Films et épisodes des médias demandés sur Seerr et présents dans Jellyfin</p>
+    </div>
+    <div class="top-actions">
+      <span class="status" id="status" data-state="loading">Chargement…</span>
+      <button type="button" id="subscribe" class="ghost">📅 S'abonner</button>
+    </div>
+  </header>
+
+  <section id="subscribe-panel" class="subscribe" hidden>
+    <p>Ajoute ce calendrier à ton téléphone, Google Agenda, Outlook ou Thunderbird. Il se met à jour automatiquement.</p>
+    <div class="subscribe-row">
+      <input id="ics-url" type="text" readonly aria-label="Adresse du flux iCal">
+      <button type="button" id="copy-ics">Copier</button>
+      <a id="webcal" class="button">Ouvrir</a>
+    </div>
+    <p class="hint">Flux séparés : <a id="ics-movie" href="/calendar.ics?type=movie">films</a> · <a id="ics-tv" href="/calendar.ics?type=tv">séries</a></p>
+  </section>
+
+  <section class="toolbar" aria-label="Navigation">
+    <div class="nav" id="month-nav">
+      <button type="button" id="prev" aria-label="Mois précédent">‹</button>
+      <h2 id="month"></h2>
+      <button type="button" id="next" aria-label="Mois suivant">›</button>
+      <button type="button" id="today" class="accent">Aujourd'hui</button>
+    </div>
+    <div class="segmented" role="group" aria-label="Affichage">
+      <button type="button" class="view" data-view="month">Mois</button>
+      <button type="button" class="view" data-view="agenda">Agenda</button>
+    </div>
+    <div class="segmented" role="group" aria-label="Filtre">
+      <button type="button" class="filter" data-filter="all">Tout</button>
+      <button type="button" class="filter" data-filter="movie">Films</button>
+      <button type="button" class="filter" data-filter="tv">Séries</button>
+    </div>
+  </section>
+
+  <section id="calendar" class="calendar">
+    <div class="weekdays"><span>Lun</span><span>Mar</span><span>Mer</span><span>Jeu</span><span>Ven</span><span>Sam</span><span>Dim</span></div>
+    <div id="days" class="days"></div>
+  </section>
+
+  <section id="agenda" class="agenda" hidden></section>
+
+  <section class="legend">
+    <span><i class="dot movie"></i> Film</span>
+    <span><i class="dot tv"></i> Épisode</span>
+    <span><span class="check">✓</span> Disponible dans Jellyfin</span>
+    <span id="updated" class="updated"></span>
+  </section>
+
+  <section id="details" class="details" aria-live="polite">
+    <h3>À venir</h3>
+    <p>Sélectionne un événement dans le calendrier pour voir ses détails.</p>
+  </section>
+
+  <footer>Les dates proviennent des métadonnées TMDB et peuvent évoluer.</footer>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,34 +1,134 @@
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 
 import requests
-from flask import Flask, jsonify, render_template
+from flask import Flask, Response, jsonify, render_template, request
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None
 
 app = Flask(__name__)
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 log = app.logger
 
+
+def env_int(name, default, minimum=None):
+    try:
+        value = int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        value = int(default)
+    return max(minimum, value) if minimum is not None else value
+
+
 SEERR_URL = os.environ.get("SEERR_URL", "").rstrip("/")
 SEERR_API_KEY = os.environ.get("SEERR_API_KEY", "")
+SEERR_PUBLIC_URL = (os.environ.get("SEERR_PUBLIC_URL") or SEERR_URL).rstrip("/")
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 TMDB_BASE_URL = "https://api.themoviedb.org/3"
 JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "").rstrip("/")
 JELLYFIN_API_KEY = os.environ.get("JELLYFIN_API_KEY", "")
-SYNC_SECONDS = max(300, int(os.environ.get("SYNC_SECONDS", "3600")))
-MEDIA_CACHE_HOURS = max(1, int(os.environ.get("MEDIA_CACHE_HOURS", "6")))
-SEASON_CACHE_HOURS = max(1, int(os.environ.get("SEASON_CACHE_HOURS", "24")))
-DB_PATH = os.environ.get("DB_PATH", "/app/data/raidtech-calendar.sqlite3")
-TMDB_IMAGE = "https://image.tmdb.org/t/p/w342"
+JELLYFIN_PUBLIC_URL = (os.environ.get("JELLYFIN_PUBLIC_URL") or JELLYFIN_URL).rstrip("/")
+DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+DIGEST_HOUR = min(23, env_int("DIGEST_HOUR", 9, 0))
 
-CACHE = {"events": [], "last_sync": None, "error": None}
+SYNC_SECONDS = env_int("SYNC_SECONDS", 3600, 300)
+MEDIA_CACHE_HOURS = env_int("MEDIA_CACHE_HOURS", 6, 1)
+SEASON_CACHE_HOURS = env_int("SEASON_CACHE_HOURS", 24, 1)
+IDLE_RECHECK_HOURS = env_int("IDLE_RECHECK_HOURS", 72, 1)
+PAST_DAYS = env_int("PAST_DAYS", 45, 0)
+LIBRARY_MOVIE_MAX_AGE_DAYS = env_int("LIBRARY_MOVIE_MAX_AGE_DAYS", 400, 0)
+LANGUAGE = os.environ.get("LANGUAGE", "fr-FR")
+RELEASE_REGION = os.environ.get("RELEASE_REGION", "FR").upper()
+DB_PATH = os.environ.get("DB_PATH", "/app/data/raidtech-calendar.sqlite3")
+TZ_NAME = os.environ.get("TZ", "Europe/Paris")
+TMDB_IMAGE = "https://image.tmdb.org/t/p/w342"
+SCHEMA_VERSION = "2"
+
+try:
+    LOCAL_TZ = ZoneInfo(TZ_NAME) if ZoneInfo else timezone.utc
+except Exception:  # unknown zone or tzdata missing
+    LOCAL_TZ = timezone.utc
+
+CACHE = {"events": [], "last_sync": None, "error": None, "warnings": []}
 LOCK = threading.Lock()
 SYNC_LOCK = threading.Lock()
+STARTED_AT = time.time()
 
+GENERIC_EPISODE_NAME = re.compile(r"^\s*(é|e)pisode\s*\d+\s*$", re.IGNORECASE)
+
+HTTP = requests.Session()
+HTTP.mount("http://", HTTPAdapter(max_retries=Retry(
+    total=2, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504),
+    allowed_methods=("GET",), respect_retry_after_header=True,
+)))
+HTTP.mount("https://", HTTP.get_adapter("http://"))
+
+
+# --------------------------------------------------------------------------- #
+# Dates
+# --------------------------------------------------------------------------- #
+
+def local_now():
+    return datetime.now(LOCAL_TZ)
+
+
+def local_today():
+    return local_now().date()
+
+
+def window_start():
+    return local_today() - timedelta(days=PAST_DAYS)
+
+
+def iso_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def as_date(value):
+    if not value:
+        return None
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).date()
+    except (ValueError, TypeError):
+        try:
+            return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            return None
+
+
+def iso_date(value):
+    parsed = as_date(value)
+    return parsed.isoformat() if parsed else None
+
+
+def parse_ts(timestamp):
+    try:
+        parsed = datetime.fromisoformat(timestamp)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def cache_is_fresh(timestamp, hours):
+    fetched = parse_ts(timestamp)
+    return bool(fetched) and datetime.now(timezone.utc) - fetched < timedelta(hours=hours)
+
+
+# --------------------------------------------------------------------------- #
+# Database
+# --------------------------------------------------------------------------- #
 
 def db_connect():
     conn = sqlite3.connect(DB_PATH, timeout=30)
@@ -38,61 +138,80 @@ def db_connect():
     return conn
 
 
+SCHEMA = """
+    CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS media_cache (
+        media_type TEXT NOT NULL, tmdb_id TEXT NOT NULL,
+        details_json TEXT NOT NULL, fetched_at TEXT NOT NULL,
+        PRIMARY KEY (media_type, tmdb_id)
+    );
+    CREATE TABLE IF NOT EXISTS season_cache (
+        tmdb_id TEXT NOT NULL, season_number INTEGER NOT NULL,
+        episodes_json TEXT NOT NULL, fetched_at TEXT NOT NULL,
+        PRIMARY KEY (tmdb_id, season_number)
+    );
+    CREATE TABLE IF NOT EXISTS events (
+        id TEXT PRIMARY KEY, media_key TEXT NOT NULL,
+        media_type TEXT NOT NULL, tmdb_id TEXT NOT NULL,
+        date TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+        short TEXT NOT NULL, subtitle TEXT NOT NULL,
+        poster TEXT NOT NULL, overview TEXT NOT NULL,
+        season INTEGER, episode INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_events_date ON events(date);
+    CREATE INDEX IF NOT EXISTS idx_events_media ON events(media_key);
+    CREATE TABLE IF NOT EXISTS media_sync (
+        media_key TEXT PRIMARY KEY, selection_json TEXT NOT NULL,
+        synced_at TEXT NOT NULL, next_check TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS library (media_key TEXT PRIMARY KEY, jellyfin_id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS availability (event_id TEXT PRIMARY KEY, jellyfin_id TEXT NOT NULL);
+"""
+
+
 def init_db():
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     with db_connect() as db:
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS media_cache (
-                media_type TEXT NOT NULL, tmdb_id TEXT NOT NULL,
-                details_json TEXT NOT NULL, fetched_at TEXT NOT NULL,
-                PRIMARY KEY (media_type, tmdb_id)
-            );
-            CREATE TABLE IF NOT EXISTS season_cache (
-                tmdb_id TEXT NOT NULL, season_number INTEGER NOT NULL,
-                episodes_json TEXT NOT NULL, fetched_at TEXT NOT NULL,
-                PRIMARY KEY (tmdb_id, season_number)
-            );
-            CREATE TABLE IF NOT EXISTS events (
-                id TEXT PRIMARY KEY, media_key TEXT NOT NULL, date TEXT NOT NULL,
-                kind TEXT NOT NULL, title TEXT NOT NULL, subtitle TEXT NOT NULL,
-                poster TEXT NOT NULL, overview TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_date ON events(date);
-            CREATE TABLE IF NOT EXISTS sync_state (
-                key TEXT PRIMARY KEY, value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS media_sync (
-                media_key TEXT PRIMARY KEY,
-                selection_json TEXT NOT NULL,
-                synced_at TEXT NOT NULL
-            );
-        """)
+        db.execute("CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        row = db.execute("SELECT value FROM sync_state WHERE key='schema_version'").fetchone()
+        if not row or row["value"] != SCHEMA_VERSION:
+            log.info("Migration du schéma SQLite vers la version %s (reconstruction du cache)", SCHEMA_VERSION)
+            for table in ("events", "media_sync", "media_cache", "season_cache", "library", "availability"):
+                db.execute(f"DROP TABLE IF EXISTS {table}")
+            db.execute("DELETE FROM sync_state WHERE key='last_sync'")
+        db.executescript(SCHEMA)
+        set_state(db, "schema_version", SCHEMA_VERSION)
 
 
-def iso_now():
-    return datetime.now(timezone.utc).isoformat()
+def set_state(db, key, value):
+    db.execute("""
+        INSERT INTO sync_state(key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    """, (key, value))
 
 
-def cache_is_fresh(timestamp, hours):
-    try:
-        fetched = datetime.fromisoformat(timestamp)
-        if fetched.tzinfo is None:
-            fetched = fetched.replace(tzinfo=timezone.utc)
-        return datetime.now(timezone.utc) - fetched < timedelta(hours=hours)
-    except (TypeError, ValueError):
-        return False
+def get_state(key):
+    with db_connect() as db:
+        row = db.execute("SELECT value FROM sync_state WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else None
 
+
+# --------------------------------------------------------------------------- #
+# Upstream APIs
+# --------------------------------------------------------------------------- #
 
 def api_get(path, params=None):
+    """Seerr / Jellyseerr API."""
     if not SEERR_URL:
         raise RuntimeError("SEERR_URL manquante")
-    response = requests.get(
+    response = HTTP.get(
         f"{SEERR_URL}/api/v1/{path.lstrip('/')}",
         headers={"X-Api-Key": SEERR_API_KEY},
         params=params, timeout=30,
     )
     response.raise_for_status()
     return response.json()
+
 
 def tmdb_api_get(path, params=None):
     if not TMDB_API_KEY:
@@ -104,70 +223,205 @@ def tmdb_api_get(path, params=None):
         headers["Authorization"] = f"Bearer {TMDB_API_KEY}"
     else:
         query["api_key"] = TMDB_API_KEY
-    response = requests.get(
-        f"{TMDB_BASE_URL}/{path.lstrip('/')}",
-        headers=headers, params=query, timeout=30,
-    )
-    # Ne jamais laisser requests inclure l'URL complète dans les erreurs :
-    # avec une clé v3, celle-ci se trouve dans la query string.
+    try:
+        response = HTTP.get(f"{TMDB_BASE_URL}/{path.lstrip('/')}",
+                            headers=headers, params=query, timeout=30)
+    except requests.RequestException as exc:
+        # The URL may contain the v3 key: never let it reach the logs.
+        raise requests.ConnectionError(
+            f"TMDB injoignable pour {path} ({type(exc).__name__})") from None
     if not response.ok:
         raise requests.HTTPError(
-            f"TMDB a répondu HTTP {response.status_code} pour {path}",
-            response=response,
-        )
+            f"TMDB a répondu HTTP {response.status_code} pour {path}", response=response)
     return response.json()
 
 
-def normalize_tmdb_episode(episode):
-    return {
-        **episode,
-        "airDate": episode.get("air_date"),
-        "seasonNumber": episode.get("season_number"),
-        "episodeNumber": episode.get("episode_number"),
-    }
+def jellyfin_get(path, params=None):
+    response = HTTP.get(
+        f"{JELLYFIN_URL}/{path.lstrip('/')}",
+        headers={"Authorization": f'MediaBrowser Token="{JELLYFIN_API_KEY}"'},
+        params=params, timeout=30,
+    )
+    response.raise_for_status()
+    return response.json()
 
 
-def normalize_tmdb_details(kind, details):
-    normalized = {
-        **details,
-        "posterPath": details.get("poster_path"),
-        "overview": details.get("overview") or "",
-    }
-    if kind == "movie":
-        normalized.update({
-            "title": details.get("title"),
-            "releaseDate": details.get("release_date"),
-        })
-    else:
-        normalized.update({
-            "name": details.get("name"),
-            "seasons": [
-                {**season, "seasonNumber": season.get("season_number")}
-                for season in details.get("seasons", [])
-            ],
-            "nextEpisodeToAir": (
-                normalize_tmdb_episode(details["next_episode_to_air"])
-                if isinstance(details.get("next_episode_to_air"), dict) else None
-            ),
-        })
-    return normalized
+def jellyfin_enabled():
+    return bool(JELLYFIN_URL and JELLYFIN_API_KEY)
 
 
-def as_date(value):
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).date()
-    except (ValueError, TypeError):
-        try:
-            return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
-        except (ValueError, TypeError):
-            return None
+def is_not_found(exc):
+    response = getattr(exc, "response", None)
+    return response is not None and response.status_code == 404
 
 
 def image_url(path):
     return f"{TMDB_IMAGE}{path}" if path else ""
 
+
+# --------------------------------------------------------------------------- #
+# Metadata normalisation (TMDB snake_case and Seerr camelCase -> one shape)
+# --------------------------------------------------------------------------- #
+
+def pick(data, *keys):
+    for key in keys:
+        if data.get(key) not in (None, ""):
+            return data.get(key)
+    return None
+
+
+def normalize_episode(episode):
+    return {
+        "air_date": iso_date(pick(episode, "air_date", "airDate")),
+        "season_number": int(pick(episode, "season_number", "seasonNumber") or 0),
+        "episode_number": int(pick(episode, "episode_number", "episodeNumber") or 0),
+        "name": episode.get("name") or "",
+        "overview": episode.get("overview") or "",
+    }
+
+
+def normalize_releases(details):
+    block = details.get("release_dates") or details.get("releases") or {}
+    results = block.get("results") if isinstance(block, dict) else None
+    releases = []
+    for country in results or []:
+        for entry in country.get("release_dates") or []:
+            released = iso_date(entry.get("release_date"))
+            if released:
+                releases.append({
+                    "country": (country.get("iso_3166_1") or "").upper(),
+                    "type": int(entry.get("type") or 0),
+                    "date": released,
+                })
+    return releases
+
+
+def normalize_details(kind, details):
+    normalized = {
+        "poster_path": pick(details, "poster_path", "posterPath"),
+        "overview": details.get("overview") or "",
+    }
+    if kind == "movie":
+        normalized.update({
+            "title": details.get("title") or "Film",
+            "release_date": iso_date(pick(details, "release_date", "releaseDate")),
+            "releases": normalize_releases(details),
+        })
+    else:
+        next_episode = pick(details, "next_episode_to_air", "nextEpisodeToAir")
+        normalized.update({
+            "title": details.get("name") or "Série",
+            "status": details.get("status") or "",
+            "last_air_date": iso_date(pick(details, "last_air_date", "lastAirDate")),
+            "seasons": [
+                {
+                    "season_number": int(pick(s, "season_number", "seasonNumber") or 0),
+                    "air_date": iso_date(pick(s, "air_date", "airDate")),
+                }
+                for s in details.get("seasons") or []
+                if str(pick(s, "season_number", "seasonNumber") or "").isdigit()
+            ],
+            "next_episode": normalize_episode(next_episode) if isinstance(next_episode, dict) else None,
+        })
+    return normalized
+
+
+def fetch_details(kind, tmdb_id):
+    if TMDB_API_KEY:
+        params = {"language": LANGUAGE}
+        if kind == "movie":
+            params["append_to_response"] = "release_dates"
+        return normalize_details(kind, tmdb_api_get(f"{kind}/{tmdb_id}", params))
+    return normalize_details(kind, api_get(f"{kind}/{tmdb_id}", {"language": LANGUAGE}))
+
+
+def fetch_season_raw(tmdb_id, season_number, language):
+    getter = tmdb_api_get if TMDB_API_KEY else api_get
+    payload = getter(f"tv/{tmdb_id}/season/{season_number}", {"language": language})
+    return [normalize_episode(ep) for ep in payload.get("episodes") or []]
+
+
+def is_generic_name(name):
+    return not name or bool(GENERIC_EPISODE_NAME.match(name))
+
+
+def fetch_season(tmdb_id, season_number):
+    episodes = fetch_season_raw(tmdb_id, season_number, LANGUAGE)
+    if LANGUAGE.lower().startswith("en") or not any(is_generic_name(e["name"]) for e in episodes):
+        return episodes
+    try:
+        english = {e["episode_number"]: e for e in fetch_season_raw(tmdb_id, season_number, "en-US")}
+    except requests.RequestException:
+        return episodes
+    for episode in episodes:
+        fallback = english.get(episode["episode_number"])
+        if not fallback:
+            continue
+        if is_generic_name(episode["name"]) and not is_generic_name(fallback["name"]):
+            episode["name"] = fallback["name"]
+        if not episode["overview"]:
+            episode["overview"] = fallback["overview"]
+    return episodes
+
+
+def get_media_details(kind, tmdb_id):
+    """Details in the normalized shape, or None when TMDB does not know the media."""
+    with db_connect() as db:
+        row = db.execute(
+            "SELECT details_json, fetched_at FROM media_cache WHERE media_type=? AND tmdb_id=?",
+            (kind, str(tmdb_id)),
+        ).fetchone()
+    if row and cache_is_fresh(row["fetched_at"], MEDIA_CACHE_HOURS):
+        return json.loads(row["details_json"])
+    try:
+        details = fetch_details(kind, tmdb_id)
+    except requests.RequestException as exc:
+        if row:
+            log.warning("Cache périmé utilisé pour %s/%s (%s)", kind, tmdb_id, exc)
+            return json.loads(row["details_json"])
+        if is_not_found(exc):
+            log.warning("Média ignoré : TMDB ne trouve pas %s/%s", kind, tmdb_id)
+            return None
+        raise
+    with db_connect() as db:
+        db.execute("""
+            INSERT INTO media_cache VALUES (?, ?, ?, ?)
+            ON CONFLICT(media_type, tmdb_id) DO UPDATE SET
+            details_json=excluded.details_json, fetched_at=excluded.fetched_at
+        """, (kind, str(tmdb_id), json.dumps(details, ensure_ascii=False), iso_now()))
+    return details
+
+
+def get_season_episodes(tmdb_id, season_number):
+    with db_connect() as db:
+        row = db.execute(
+            "SELECT episodes_json, fetched_at FROM season_cache WHERE tmdb_id=? AND season_number=?",
+            (str(tmdb_id), int(season_number)),
+        ).fetchone()
+    if row and cache_is_fresh(row["fetched_at"], SEASON_CACHE_HOURS):
+        return json.loads(row["episodes_json"])
+    try:
+        episodes = fetch_season(tmdb_id, season_number)
+    except requests.RequestException as exc:
+        if row:
+            log.warning("Cache périmé utilisé pour la saison %s de %s (%s)", season_number, tmdb_id, exc)
+            return json.loads(row["episodes_json"])
+        if is_not_found(exc):
+            log.warning("Saison %s ignorée : introuvable pour la série %s", season_number, tmdb_id)
+            return []
+        raise
+    with db_connect() as db:
+        db.execute("""
+            INSERT INTO season_cache VALUES (?, ?, ?, ?)
+            ON CONFLICT(tmdb_id, season_number) DO UPDATE SET
+            episodes_json=excluded.episodes_json, fetched_at=excluded.fetched_at
+        """, (str(tmdb_id), int(season_number), json.dumps(episodes, ensure_ascii=False), iso_now()))
+    return episodes
+
+
+# --------------------------------------------------------------------------- #
+# Sources: Seerr requests + Jellyfin library
+# --------------------------------------------------------------------------- #
 
 def get_requests():
     if not SEERR_API_KEY:
@@ -188,123 +442,37 @@ def get_requests():
 
 
 def get_jellyfin_media():
-    if not JELLYFIN_URL or not JELLYFIN_API_KEY:
-        log.warning("Jellyfin non configuré : synchronisation Seerr uniquement")
-        return []
-    headers = {"Authorization": f'MediaBrowser Token="{JELLYFIN_API_KEY}"'}
+    """Returns (items, ok). ok=False means Jellyfin is configured but unreachable."""
+    if not jellyfin_enabled():
+        return [], True
     items, start = [], 0
-    while True:
-        response = requests.get(
-            f"{JELLYFIN_URL}/Items", headers=headers,
-            params={
+    try:
+        while True:
+            payload = jellyfin_get("Items", {
                 "Recursive": "true", "IncludeItemTypes": "Series,Movie",
-                "Fields": "ProviderIds", "StartIndex": start, "Limit": 100,
-            }, timeout=30,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        batch = payload.get("Items", [])
-        items.extend(batch)
-        total = payload.get("TotalRecordCount", 0)
-        if not batch or (total and len(items) >= total):
-            break
-        start += len(batch)
+                "Fields": "ProviderIds", "StartIndex": start, "Limit": 200,
+            })
+            batch = payload.get("Items", [])
+            items.extend(batch)
+            total = payload.get("TotalRecordCount", 0)
+            if not batch or (total and len(items) >= total):
+                break
+            start += len(batch)
+    except (requests.RequestException, ValueError) as exc:
+        log.warning("Jellyfin injoignable, bibliothèque ignorée pour ce cycle : %s", exc)
+        return [], False
 
     media = []
     for item in items:
         kind = {"Series": "tv", "Movie": "movie"}.get(item.get("Type"))
         tmdb_id = (item.get("ProviderIds") or {}).get("Tmdb")
         if kind and tmdb_id:
-            media.append({"mediaType": kind, "tmdbId": str(tmdb_id)})
+            media.append({
+                "mediaType": kind, "tmdbId": str(tmdb_id), "jellyfinId": item.get("Id") or "",
+                "premiere": iso_date(item.get("PremiereDate")),
+            })
     log.info("Jellyfin : %s médias parcourus, %s avec TMDB", len(items), len(media))
-    return media
-
-
-def get_media_details(kind, tmdb_id):
-    with db_connect() as db:
-        row = db.execute(
-            "SELECT details_json, fetched_at FROM media_cache WHERE media_type=? AND tmdb_id=?",
-            (kind, str(tmdb_id)),
-        ).fetchone()
-    if row and cache_is_fresh(row["fetched_at"], MEDIA_CACHE_HOURS):
-        return json.loads(row["details_json"])
-
-    try:
-        details = normalize_tmdb_details(kind, tmdb_api_get(f"{kind}/{tmdb_id}", {"language": "fr-FR"}))
-        with db_connect() as db:
-            db.execute("""
-                INSERT INTO media_cache VALUES (?, ?, ?, ?)
-                ON CONFLICT(media_type, tmdb_id) DO UPDATE SET
-                details_json=excluded.details_json, fetched_at=excluded.fetched_at
-            """, (kind, str(tmdb_id), json.dumps(details, ensure_ascii=False), iso_now()))
-        return details
-    except requests.HTTPError as exc:
-        if exc.response is not None and exc.response.status_code == 404:
-            if row:
-                log.warning(
-                    "TMDB ne trouve plus %s/%s : conservation du cache existant",
-                    kind, tmdb_id,
-                )
-                return json.loads(row["details_json"])
-            log.warning(
-                "Média ignoré : TMDB ne trouve pas %s/%s (HTTP 404)",
-                kind, tmdb_id,
-            )
-            return {}
-        if row:
-            log.warning("Utilisation du cache TMDB périmé pour %s/%s", kind, tmdb_id)
-            return json.loads(row["details_json"])
-        raise
-    except requests.RequestException:
-        if row:
-            log.warning("Utilisation du cache TMDB périmé pour %s/%s", kind, tmdb_id)
-            return json.loads(row["details_json"])
-        raise
-
-
-def get_season_episodes(tmdb_id, season_number):
-    with db_connect() as db:
-        row = db.execute(
-            "SELECT episodes_json, fetched_at FROM season_cache WHERE tmdb_id=? AND season_number=?",
-            (str(tmdb_id), int(season_number)),
-        ).fetchone()
-    if row and cache_is_fresh(row["fetched_at"], SEASON_CACHE_HOURS):
-        return json.loads(row["episodes_json"])
-    try:
-        payload = tmdb_api_get(f"tv/{tmdb_id}/season/{season_number}", {"language": "fr-FR"})
-        episodes = [normalize_tmdb_episode(ep) for ep in (payload.get("episodes") or [])]
-        with db_connect() as db:
-            db.execute("""
-                INSERT INTO season_cache VALUES (?, ?, ?, ?)
-                ON CONFLICT(tmdb_id, season_number) DO UPDATE SET
-                episodes_json=excluded.episodes_json, fetched_at=excluded.fetched_at
-            """, (str(tmdb_id), int(season_number),
-                  json.dumps(episodes, ensure_ascii=False), iso_now()))
-        return episodes
-    except requests.HTTPError as exc:
-        if exc.response is not None and exc.response.status_code == 404:
-            if row:
-                log.warning(
-                    "TMDB ne trouve plus la saison %s de %s : conservation du cache",
-                    season_number, tmdb_id,
-                )
-                return json.loads(row["episodes_json"])
-            log.warning(
-                "Saison %s ignorée : TMDB ne la trouve pas pour la série %s (HTTP 404)",
-                season_number, tmdb_id,
-            )
-            return []
-        if row:
-            log.warning("Utilisation du cache périmé pour la saison %s de %s",
-                        season_number, tmdb_id)
-            return json.loads(row["episodes_json"])
-        raise
-    except requests.RequestException:
-        if row:
-            log.warning("Utilisation du cache périmé pour la saison %s de %s",
-                        season_number, tmdb_id)
-            return json.loads(row["episodes_json"])
-        raise
+    return media, True
 
 
 def collect_candidates():
@@ -315,181 +483,290 @@ def collect_candidates():
         tmdb_id = media.get("tmdbId") or req.get("mediaId") or media.get("id")
         if kind not in ("movie", "tv") or not tmdb_id:
             continue
-        key = (kind, str(tmdb_id))
-        selection = candidates.setdefault(key, {"seasons": set(), "all_seasons": False})
+        selection = candidates.setdefault((kind, str(tmdb_id)), {"seasons": set(), "all_seasons": False})
         seasons = req.get("seasons")
         if isinstance(seasons, list) and seasons:
-            selection["seasons"].update(
-                int(s) for s in seasons if str(s).isdigit() and int(s) > 0
-            )
+            for season in seasons:
+                number = season.get("seasonNumber") if isinstance(season, dict) else season
+                if str(number).isdigit() and int(number) > 0:
+                    selection["seasons"].add(int(number))
         else:
             selection["all_seasons"] = True
 
-    for item in get_jellyfin_media():
-        key = (item["mediaType"], str(item["tmdbId"]))
+    jellyfin_items, jellyfin_ok = get_jellyfin_media()
+    library = {}
+    oldest_movie = local_today() - timedelta(days=LIBRARY_MOVIE_MAX_AGE_DAYS)
+    for item in jellyfin_items:
+        key = (item["mediaType"], item["tmdbId"])
+        if item["jellyfinId"]:
+            library[f"{key[0]}:{key[1]}"] = item["jellyfinId"]
+        if item["mediaType"] == "movie":
+            premiere = as_date(item["premiere"])
+            # Old movies already in the library can't have an upcoming release.
+            if key not in candidates and premiere and premiere < oldest_movie:
+                continue
         selection = candidates.setdefault(key, {"seasons": set(), "all_seasons": False})
         if item["mediaType"] == "tv":
             selection["all_seasons"] = True
-    return candidates
+    return candidates, library, jellyfin_ok
+
+
+# --------------------------------------------------------------------------- #
+# Event building
+# --------------------------------------------------------------------------- #
+
+def movie_release_events(details):
+    """Returns [(date, short, subtitle)] for the configured region."""
+    releases = details.get("releases") or []
+
+    def first(types, country):
+        dates = [r["date"] for r in releases if r["country"] == country and r["type"] in types]
+        return min(dates) if dates else None
+
+    cinema = first({2, 3}, RELEASE_REGION) or details.get("release_date")
+    digital = (first({4}, RELEASE_REGION) or first({4}, "US")
+               or first({5}, RELEASE_REGION) or first({5}, "US"))
+    if digital and (not cinema or digital <= cinema):
+        return [(digital, "Streaming", "Sortie en streaming / VOD")]
+    found = []
+    if cinema:
+        found.append((cinema, "Cinéma", "Sortie au cinéma"))
+    if digital:
+        found.append((digital, "Numérique", "Sortie numérique (VOD / streaming)"))
+    return found
+
+
+def relevant_seasons(details, selection, start):
+    seasons = [s for s in details.get("seasons") or [] if s["season_number"] > 0]
+    next_episode = details.get("next_episode")
+    last_air = as_date(details.get("last_air_date"))
+    if (details.get("status") in ("Ended", "Canceled") and not next_episode
+            and last_air and last_air < start):
+        return []
+    chosen = set()
+    dated = [s for s in seasons if s["air_date"]]
+    if dated:
+        chosen.add(max(dated, key=lambda s: (s["air_date"], s["season_number"]))["season_number"])
+    for season in seasons:
+        air = as_date(season["air_date"])
+        if air is None or air >= start:
+            chosen.add(season["season_number"])
+    if next_episode and next_episode["season_number"] > 0:
+        chosen.add(next_episode["season_number"])
+    if not selection["all_seasons"]:
+        chosen &= set(selection["seasons"])
+    return sorted(chosen)
 
 
 def build_events(kind, tmdb_id, selection):
-    today = date.today()
+    """Returns (events, idle). idle=True when nothing is upcoming (re-check less often)."""
+    start, today = window_start(), local_today()
     details = get_media_details(kind, tmdb_id)
+    if details is None:
+        return [], True
     media_key = f"{kind}:{tmdb_id}"
+    base = {
+        "media_key": media_key, "media_type": kind, "tmdb_id": str(tmdb_id),
+        "kind": kind, "title": details.get("title") or "",
+        "poster": image_url(details.get("poster_path")),
+        "season": None, "episode": None,
+    }
     events = []
 
     if kind == "movie":
-        release = as_date(details.get("releaseDate"))
-        if release and release >= today:
+        for index, (released, short, subtitle) in enumerate(movie_release_events(details)):
+            if as_date(released) < start:
+                continue
             events.append({
-                "id": f"movie-{tmdb_id}", "media_key": media_key,
-                "date": release.isoformat(), "kind": "movie",
-                "title": details.get("title") or "Film", "subtitle": "Sortie du film",
-                "poster": image_url(details.get("posterPath")),
-                "overview": details.get("overview") or "",
+                **base, "id": f"movie-{tmdb_id}-{index}", "date": released,
+                "short": short, "subtitle": subtitle, "overview": details.get("overview") or "",
             })
-        return events
-
-    title = details.get("name") or "Série"
-    seasons = details.get("seasons") or []
-    if selection["all_seasons"]:
-        numbers = [
-            int(s["seasonNumber"]) for s in seasons
-            if s.get("seasonNumber") is not None
-            and str(s.get("seasonNumber")).isdigit()
-            and int(s["seasonNumber"]) > 0
-        ]
     else:
-        numbers = sorted(selection["seasons"])
+        episodes = []
+        for number in relevant_seasons(details, selection, start):
+            episodes.extend(get_season_episodes(tmdb_id, number))
+        if details.get("next_episode"):
+            episodes.append(details["next_episode"])
+        allowed = None if selection["all_seasons"] else set(selection["seasons"])
+        seen = set()
+        for episode in episodes:
+            air = as_date(episode.get("air_date"))
+            season, number = episode["season_number"], episode["episode_number"]
+            if not air or air < start or season <= 0 or (allowed is not None and season not in allowed):
+                continue
+            event_id = f"tv-{tmdb_id}-s{season}-e{number}"
+            if event_id in seen:
+                continue
+            seen.add(event_id)
+            code = f"S{season:02d}E{number:02d}"
+            events.append({
+                **base, "id": event_id, "date": air.isoformat(),
+                "short": code, "subtitle": f"{code} · {episode.get('name') or 'Épisode'}",
+                "overview": episode.get("overview") or details.get("overview") or "",
+                "season": season, "episode": number,
+            })
 
-    episodes = []
-    next_episode = details.get("nextEpisodeToAir")
-    if isinstance(next_episode, dict):
-        episodes.append(next_episode)
-    for number in sorted(set(numbers)):
-        episodes.extend(get_season_episodes(tmdb_id, number))
+    idle = not any(as_date(e["date"]) >= today for e in events)
+    return events, idle
 
-    seen = set()
-    for episode in episodes:
-        air_date = as_date(episode.get("airDate"))
-        if not air_date or air_date < today:
-            continue
-        season = int(episode.get("seasonNumber") or 0)
-        number = int(episode.get("episodeNumber") or 0)
-        event_id = f"tv-{tmdb_id}-s{season}-e{number}"
-        if event_id in seen:
-            continue
-        seen.add(event_id)
-        events.append({
-            "id": event_id, "media_key": media_key,
-            "date": air_date.isoformat(), "kind": "tv", "title": title,
-            "subtitle": f"S{season:02d}E{number:02d} · {episode.get('name') or 'Épisode'}",
-            "poster": image_url(details.get("posterPath")),
-            "overview": episode.get("overview") or details.get("overview") or "",
-        })
-    return events
+
+EVENT_COLUMNS = ("id", "media_key", "media_type", "tmdb_id", "date", "kind", "title",
+                 "short", "subtitle", "poster", "overview", "season", "episode")
 
 
 def load_events():
     with db_connect() as db:
         rows = db.execute("""
-            SELECT id, date, kind, title, subtitle, poster, overview
-            FROM events WHERE date >= ? ORDER BY date, title
-        """, (date.today().isoformat(),)).fetchall()
+            SELECT e.id, e.date, e.kind, e.media_type, e.tmdb_id, e.title, e.short,
+                   e.subtitle, e.poster, e.overview, e.season, e.episode,
+                   a.jellyfin_id IS NOT NULL AS available,
+                   COALESCE(a.jellyfin_id, l.jellyfin_id) AS jellyfin_id
+            FROM events e
+            LEFT JOIN availability a ON a.event_id = e.id
+            LEFT JOIN library l ON l.media_key = e.media_key
+            WHERE e.date >= ? ORDER BY e.date, e.title, e.season, e.episode
+        """, (window_start().isoformat(),)).fetchall()
         state = dict(db.execute("SELECT key, value FROM sync_state").fetchall())
-    return [dict(row) for row in rows], state.get("last_sync")
+    events = []
+    for row in rows:
+        event = dict(row)
+        event["available"] = bool(event["available"])
+        events.append(event)
+    return events, state.get("last_sync")
+
+
+# --------------------------------------------------------------------------- #
+# Jellyfin availability
+# --------------------------------------------------------------------------- #
+
+def jellyfin_episode_ids(series_id):
+    payload = jellyfin_get(f"Shows/{series_id}/Episodes", {"IsMissing": "false"})
+    found = {}
+    for item in payload.get("Items", []):
+        if item.get("LocationType") == "Virtual":
+            continue
+        season, first = item.get("ParentIndexNumber"), item.get("IndexNumber")
+        if season is None or first is None:
+            continue
+        last = item.get("IndexNumberEnd") or first
+        for number in range(int(first), int(last) + 1):
+            found[(int(season), number)] = item.get("Id") or series_id
+    return found
+
+
+def compute_availability(library):
+    """event_id -> Jellyfin item id, for events already present in the library."""
+    if not library:
+        return {}
+    horizon = (local_today() + timedelta(days=1)).isoformat()
+    with db_connect() as db:
+        rows = db.execute(
+            "SELECT id, media_key, media_type, season, episode, date FROM events"
+        ).fetchall()
+    available, series_rows = {}, {}
+    for row in rows:
+        jellyfin_id = library.get(row["media_key"])
+        if not jellyfin_id:
+            continue
+        if row["media_type"] == "movie":
+            available[row["id"]] = jellyfin_id
+        elif row["date"] <= horizon:
+            series_rows.setdefault(row["media_key"], []).append(row)
+    for media_key, episodes in series_rows.items():
+        try:
+            present = jellyfin_episode_ids(library[media_key])
+        except (requests.RequestException, ValueError) as exc:
+            log.warning("Épisodes Jellyfin indisponibles pour %s : %s", media_key, exc)
+            continue
+        for row in episodes:
+            item_id = present.get((row["season"], row["episode"]))
+            if item_id:
+                available[row["id"]] = item_id
+    return available
+
+
+# --------------------------------------------------------------------------- #
+# Sync
+# --------------------------------------------------------------------------- #
+
+def refresh_cache(error=None, warnings=None):
+    events, last_sync = load_events()
+    with LOCK:
+        CACHE.update(events=events, last_sync=last_sync, error=error, warnings=warnings or [])
 
 
 def perform_sync():
     if not SYNC_LOCK.acquire(blocking=False):
         log.info("Synchronisation déjà en cours")
         return
-
     try:
-        candidates = collect_candidates()
+        candidates, library, jellyfin_ok = collect_candidates()
         log.info("%s médias uniques détectés", len(candidates))
-        updated = {}
-        failed = set()
-        skipped = 0
-        now = iso_now()
+        now = datetime.now(timezone.utc)
+        updated, failed, skipped = {}, [], 0
 
         with db_connect() as db:
-            previous = {
-                row["media_key"]: row
-                for row in db.execute(
-                    "SELECT media_key, selection_json, synced_at FROM media_sync"
-                ).fetchall()
-            }
+            previous = {row["media_key"]: row for row in db.execute(
+                "SELECT media_key, selection_json, next_check FROM media_sync").fetchall()}
 
         for (kind, tmdb_id), selection in candidates.items():
             media_key = f"{kind}:{tmdb_id}"
-            selection_data = {
-                "all_seasons": selection["all_seasons"],
-                "seasons": sorted(selection["seasons"])
-            }
-            selection_json = json.dumps(selection_data, sort_keys=True)
+            selection_json = json.dumps(
+                {"all_seasons": selection["all_seasons"], "seasons": sorted(selection["seasons"])},
+                sort_keys=True)
             old = previous.get(media_key)
-
-            if (
-                old
-                and old["selection_json"] == selection_json
-                and cache_is_fresh(old["synced_at"], MEDIA_CACHE_HOURS)
-            ):
+            next_check = parse_ts(old["next_check"]) if old else None
+            if old and old["selection_json"] == selection_json and next_check and next_check > now:
                 skipped += 1
                 continue
-
             try:
-                events = build_events(kind, tmdb_id, selection)
-                updated[media_key] = {
-                    "events": events,
-                    "selection_json": selection_json
-                }
+                events, idle = build_events(kind, tmdb_id, selection)
             except Exception:
-                failed.add(media_key)
+                failed.append(media_key)
                 log.exception("Erreur de traitement pour %s", media_key)
+                continue
+            hours = IDLE_RECHECK_HOURS if idle else MEDIA_CACHE_HOURS
+            updated[media_key] = (events, selection_json, (now + timedelta(hours=hours)).isoformat())
 
         with db_connect() as db:
-            for media_key, result in updated.items():
+            for media_key, (events, selection_json, next_check) in updated.items():
                 db.execute("DELETE FROM events WHERE media_key=?", (media_key,))
-                for event in result["events"]:
-                    db.execute("""
-                        INSERT OR REPLACE INTO events
-                        (id, media_key, date, kind, title, subtitle, poster, overview)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """, tuple(event[k] for k in (
-                        "id", "media_key", "date", "kind", "title",
-                        "subtitle", "poster", "overview"
-                    )))
+                db.executemany(
+                    f"INSERT OR REPLACE INTO events ({', '.join(EVENT_COLUMNS)}) "
+                    f"VALUES ({', '.join('?' * len(EVENT_COLUMNS))})",
+                    [tuple(event[c] for c in EVENT_COLUMNS) for event in events])
                 db.execute("""
-                    INSERT INTO media_sync (media_key, selection_json, synced_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(media_key) DO UPDATE SET
-                    selection_json=excluded.selection_json,
-                    synced_at=excluded.synced_at
-                """, (media_key, result["selection_json"], now))
+                    INSERT INTO media_sync (media_key, selection_json, synced_at, next_check)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(media_key) DO UPDATE SET selection_json=excluded.selection_json,
+                    synced_at=excluded.synced_at, next_check=excluded.next_check
+                """, (media_key, selection_json, now.isoformat(), next_check))
 
-            active = {f"{kind}:{tmdb_id}" for kind, tmdb_id in candidates}
-            for row in db.execute("SELECT media_key FROM media_sync").fetchall():
-                if row["media_key"] not in active:
-                    db.execute("DELETE FROM media_sync WHERE media_key=?", (row["media_key"],))
-            for row in db.execute("SELECT DISTINCT media_key FROM events").fetchall():
-                if row["media_key"] not in active:
-                    db.execute("DELETE FROM events WHERE media_key=?", (row["media_key"],))
-            db.execute("DELETE FROM events WHERE date < ?", (date.today().isoformat(),))
-            db.execute("""
-                INSERT INTO sync_state(key,value) VALUES('last_sync',?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value
-            """, (now,))
+            # Only prune when every source answered, otherwise a Jellyfin outage
+            # would wipe every library-only series from the calendar.
+            if jellyfin_ok:
+                active = {f"{kind}:{tmdb_id}" for kind, tmdb_id in candidates}
+                for table in ("media_sync", "events"):
+                    for row in db.execute(f"SELECT DISTINCT media_key FROM {table}").fetchall():
+                        if row["media_key"] not in active:
+                            db.execute(f"DELETE FROM {table} WHERE media_key=?", (row["media_key"],))
+                db.execute("DELETE FROM library")
+                db.executemany("INSERT INTO library VALUES (?, ?)", library.items())
+            db.execute("DELETE FROM events WHERE date < ?", (window_start().isoformat(),))
+            set_state(db, "last_sync", now.isoformat())
 
-        events, last_sync = load_events()
-        error = f"{len(failed)} média(s) en erreur" if failed else None
-        with LOCK:
-            CACHE.update(events=events, last_sync=last_sync, error=error)
-        log.info(
-            "Synchronisation terminée : %s événements, %s actualisés, %s ignorés, %s erreurs",
-            len(events), len(updated), skipped, len(failed)
-        )
+        if jellyfin_ok:
+            available = compute_availability(library)
+            with db_connect() as db:
+                db.execute("DELETE FROM availability")
+                db.executemany("INSERT INTO availability VALUES (?, ?)", available.items())
+
+        warnings = list(failed)
+        if not jellyfin_ok:
+            warnings.append("jellyfin")
+        refresh_cache(warnings=warnings)
+        log.info("Synchronisation terminée : %s événements, %s actualisés, %s ignorés, %s erreurs",
+                 len(CACHE["events"]), len(updated), skipped, len(failed))
     finally:
         SYNC_LOCK.release()
 
@@ -505,6 +782,127 @@ def sync_loop():
         time.sleep(SYNC_SECONDS)
 
 
+# --------------------------------------------------------------------------- #
+# Discord daily digest
+# --------------------------------------------------------------------------- #
+
+def digest_payload(events):
+    lines = []
+    for event in events:
+        icon = "🎬" if event["kind"] == "movie" else "📺"
+        check = " ✅" if event.get("available") else ""
+        detail = event["subtitle"] if event["kind"] == "tv" else event["short"]
+        lines.append(f"{icon} **{event['title']}** — {detail}{check}")
+    description = "\n".join(lines)
+    if len(description) > 4000:
+        description = description[:3990].rsplit("\n", 1)[0] + "\n…"
+    return {
+        "username": "Raidtech Calendar",
+        "embeds": [{
+            "title": "📅 Au programme aujourd'hui",
+            "description": description,
+            "color": 0x426DA9,
+        }],
+    }
+
+
+def maybe_send_digest():
+    now = local_now()
+    if not DISCORD_WEBHOOK_URL or not (DIGEST_HOUR <= now.hour < DIGEST_HOUR + 3):
+        return False
+    today = now.date().isoformat()
+    if get_state("last_digest") == today:
+        return False
+    with db_connect() as db:
+        set_state(db, "last_digest", today)
+    with LOCK:
+        todays = [e for e in CACHE["events"] if e["date"] == today]
+    if not todays:
+        return False
+    try:
+        requests.post(DISCORD_WEBHOOK_URL, json=digest_payload(todays), timeout=15).raise_for_status()
+        log.info("Récap Discord envoyé (%s événements)", len(todays))
+        return True
+    except requests.RequestException as exc:
+        log.warning("Envoi du récap Discord impossible : %s", type(exc).__name__)
+        return False
+
+
+def digest_loop():
+    while True:
+        try:
+            maybe_send_digest()
+        except Exception:
+            log.exception("Erreur du récap Discord")
+        time.sleep(60)
+
+
+# --------------------------------------------------------------------------- #
+# iCalendar feed
+# --------------------------------------------------------------------------- #
+
+def ics_escape(text):
+    return (str(text or "").replace("\\", "\\\\").replace(";", "\\;")
+            .replace(",", "\\,").replace("\r\n", "\\n").replace("\n", "\\n"))
+
+
+def ics_fold(line):
+    raw = line.encode("utf-8")
+    if len(raw) <= 75:
+        return line
+    parts, current = [], b""
+    for char in line:
+        encoded = char.encode("utf-8")
+        limit = 75 if not parts else 74
+        if len(current) + len(encoded) > limit:
+            parts.append(current.decode("utf-8"))
+            current = b""
+        current += encoded
+    parts.append(current.decode("utf-8"))
+    return "\r\n ".join(parts)
+
+
+def media_link(event):
+    if not SEERR_PUBLIC_URL:
+        return ""
+    return f"{SEERR_PUBLIC_URL}/{event['media_type']}/{event['tmdb_id']}"
+
+
+def build_ics(events, last_sync):
+    stamp = (parse_ts(last_sync) or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    stamp = stamp.strftime("%Y%m%dT%H%M%SZ")
+    lines = [
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Raidtech//Calendar//FR",
+        "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:Raidtech Calendar",
+        f"X-WR-TIMEZONE:{TZ_NAME}", "REFRESH-INTERVAL;VALUE=DURATION:PT6H", "X-PUBLISHED-TTL:PT6H",
+    ]
+    for event in events:
+        start = as_date(event["date"])
+        summary = f"{'🎬' if event['kind'] == 'movie' else '📺'} {event['title']} · {event['short']}"
+        description = f"{event['subtitle']}\n\n{event['overview']}".strip()
+        lines += [
+            "BEGIN:VEVENT",
+            f"UID:{event['id']}@raidtech-calendar",
+            f"DTSTAMP:{stamp}",
+            f"DTSTART;VALUE=DATE:{start:%Y%m%d}",
+            f"DTEND;VALUE=DATE:{start + timedelta(days=1):%Y%m%d}",
+            f"SUMMARY:{ics_escape(summary)}",
+            f"DESCRIPTION:{ics_escape(description)}",
+            "TRANSP:TRANSPARENT",
+            f"CATEGORIES:{'Film' if event['kind'] == 'movie' else 'Série'}",
+        ]
+        link = media_link(event)
+        if link:
+            lines.append(f"URL:{link}")
+        lines.append("END:VEVENT")
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(ics_fold(line) for line in lines) + "\r\n"
+
+
+# --------------------------------------------------------------------------- #
+# HTTP routes
+# --------------------------------------------------------------------------- #
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -513,24 +911,74 @@ def index():
 @app.route("/api/events")
 def api_events():
     with LOCK:
-        return jsonify(CACHE)
+        payload = dict(CACHE)
+    payload.update(
+        today=local_today().isoformat(),
+        past_days=PAST_DAYS,
+        links={"seerr": SEERR_PUBLIC_URL, "jellyfin": JELLYFIN_PUBLIC_URL},
+    )
+    return jsonify(payload)
+
+
+@app.route("/calendar.ics")
+def calendar_ics():
+    kind = request.args.get("type")
+    with LOCK:
+        events, last_sync = list(CACHE["events"]), CACHE["last_sync"]
+    if kind in ("movie", "tv"):
+        events = [e for e in events if e["kind"] == kind]
+    return Response(build_ics(events, last_sync), mimetype="text/calendar",
+                    headers={"Content-Disposition": 'inline; filename="raidtech-calendar.ics"'})
 
 
 @app.route("/health")
 def health():
+    with LOCK:
+        last_sync, error, warnings = CACHE["last_sync"], CACHE["error"], list(CACHE["warnings"])
+    synced = parse_ts(last_sync)
+    age = (datetime.now(timezone.utc) - synced).total_seconds() if synced else None
+    grace = 3 * SYNC_SECONDS + 900
+    stale = (age is None and time.time() - STARTED_AT > 900) or (age is not None and age > grace)
+    configured = bool(SEERR_API_KEY and SEERR_URL)
+    ok = configured and not stale
     return jsonify({
-        "ok": True,
-        "configured": bool(SEERR_API_KEY and SEERR_URL and TMDB_API_KEY),
+        "ok": ok,
+        "configured": configured,
+        "metadata_source": "tmdb" if TMDB_API_KEY else "seerr",
         "database": os.path.exists(DB_PATH),
-    })
+        "last_sync": last_sync,
+        "last_sync_age_seconds": int(age) if age is not None else None,
+        "error": error,
+        "warnings": warnings,
+    }), 200 if ok else 503
+
+
+# --------------------------------------------------------------------------- #
+# Startup
+# --------------------------------------------------------------------------- #
+
+_STARTED = False
+
+
+def bootstrap():
+    global _STARTED
+    if _STARTED:
+        return
+    _STARTED = True
+    init_db()
+    try:
+        refresh_cache()
+    except Exception:
+        log.exception("Impossible de charger le cache SQLite au démarrage")
+    if os.environ.get("DISABLE_BACKGROUND") == "1":
+        return
+    threading.Thread(target=sync_loop, name="sync", daemon=True).start()
+    threading.Thread(target=digest_loop, name="digest", daemon=True).start()
+
+
+if os.environ.get("RAIDTECH_NO_BOOTSTRAP") != "1":
+    bootstrap()
 
 
 if __name__ == "__main__":
-    init_db()
-    try:
-        events, last_sync = load_events()
-        CACHE.update(events=events, last_sync=last_sync, error=None)
-    except Exception:
-        log.exception("Impossible de charger le cache SQLite au démarrage")
-    threading.Thread(target=sync_loop, daemon=True).start()
-    app.run(host="0.0.0.0", port=30050, threaded=True)
+    app.run(host="0.0.0.0", port=int(os.environ.get("APP_PORT", "30050")), threaded=True)

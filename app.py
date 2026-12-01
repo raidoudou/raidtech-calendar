@@ -47,6 +47,7 @@ MEDIA_CACHE_HOURS = env_int("MEDIA_CACHE_HOURS", 6, 1)
 SEASON_CACHE_HOURS = env_int("SEASON_CACHE_HOURS", 24, 1)
 IDLE_RECHECK_HOURS = env_int("IDLE_RECHECK_HOURS", 72, 1)
 PAST_DAYS = env_int("PAST_DAYS", 45, 0)
+MISSING_AFTER_DAYS = env_int("MISSING_AFTER_DAYS", 2, 0)
 LIBRARY_MOVIE_MAX_AGE_DAYS = env_int("LIBRARY_MOVIE_MAX_AGE_DAYS", 400, 0)
 LANGUAGE = os.environ.get("LANGUAGE", "fr-FR")
 RELEASE_REGION = os.environ.get("RELEASE_REGION", "FR").upper()
@@ -167,6 +168,7 @@ SCHEMA = """
     );
     CREATE TABLE IF NOT EXISTS library (media_key TEXT PRIMARY KEY, jellyfin_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS availability (event_id TEXT PRIMARY KEY, jellyfin_id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS notified_missing (event_id TEXT PRIMARY KEY, notified_at TEXT NOT NULL);
 """
 
 
@@ -177,7 +179,8 @@ def init_db():
         row = db.execute("SELECT value FROM sync_state WHERE key='schema_version'").fetchone()
         if not row or row["value"] != SCHEMA_VERSION:
             log.info("Migration du schéma SQLite vers la version %s (reconstruction du cache)", SCHEMA_VERSION)
-            for table in ("events", "media_sync", "media_cache", "season_cache", "library", "availability"):
+            for table in ("events", "media_sync", "media_cache", "season_cache", "library",
+                          "availability", "notified_missing"):
                 db.execute(f"DROP TABLE IF EXISTS {table}")
             db.execute("DELETE FROM sync_state WHERE key='last_sync'")
         db.executescript(SCHEMA)
@@ -632,8 +635,21 @@ def load_events():
     for row in rows:
         event = dict(row)
         event["available"] = bool(event["available"])
+        event["missing"] = is_missing(event)
         events.append(event)
     return events, state.get("last_sync")
+
+
+def is_missing(event):
+    """Released a while ago but still not in Jellyfin: the download pipeline likely failed.
+
+    Theatrical releases are ignored: a movie can only be expected once it is out digitally.
+    """
+    if not jellyfin_enabled() or event["available"]:
+        return False
+    if event["kind"] == "movie" and event["short"] not in ("Numérique", "Streaming"):
+        return False
+    return event["date"] <= (local_today() - timedelta(days=MISSING_AFTER_DAYS)).isoformat()
 
 
 # --------------------------------------------------------------------------- #
@@ -656,9 +672,9 @@ def jellyfin_episode_ids(series_id):
 
 
 def compute_availability(library):
-    """event_id -> Jellyfin item id, for events already present in the library."""
+    """Returns ({event_id: Jellyfin item id}, media keys whose episodes could not be checked)."""
     if not library:
-        return {}
+        return {}, set()
     horizon = (local_today() + timedelta(days=1)).isoformat()
     with db_connect() as db:
         rows = db.execute(
@@ -673,17 +689,80 @@ def compute_availability(library):
             available[row["id"]] = jellyfin_id
         elif row["date"] <= horizon:
             series_rows.setdefault(row["media_key"], []).append(row)
+    failed = set()
     for media_key, episodes in series_rows.items():
         try:
             present = jellyfin_episode_ids(library[media_key])
         except (requests.RequestException, ValueError) as exc:
             log.warning("Épisodes Jellyfin indisponibles pour %s : %s", media_key, exc)
+            failed.add(media_key)
             continue
         for row in episodes:
             item_id = present.get((row["season"], row["episode"]))
             if item_id:
                 available[row["id"]] = item_id
-    return available
+    return available, failed
+
+
+def save_availability(available, failed):
+    with db_connect() as db:
+        # Keep the previous answer for series Jellyfin could not be asked about,
+        # so a transient error never turns their episodes into "missing".
+        keep = [row["id"] for row in db.execute(
+            f"SELECT id FROM events WHERE media_key IN ({', '.join('?' * len(failed))})",
+            tuple(failed)).fetchall()] if failed else []
+        if keep:
+            db.execute(f"DELETE FROM availability WHERE event_id NOT IN ({', '.join('?' * len(keep))})",
+                       tuple(keep))
+        else:
+            db.execute("DELETE FROM availability")
+        db.executemany("INSERT OR REPLACE INTO availability VALUES (?, ?)", available.items())
+
+
+def missing_payload(events):
+    lines = []
+    for event in events[:30]:
+        icon = "🎬" if event["kind"] == "movie" else "📺"
+        detail = event["subtitle"] if event["kind"] == "tv" else event["subtitle"].lower()
+        lines.append(f"{icon} **{event['title']}** — {detail} (sorti le {as_date(event['date']):%d/%m})")
+    if len(events) > 30:
+        lines.append(f"… et {len(events) - 30} autre(s)")
+    return {
+        "username": "Raidtech Calendar",
+        "embeds": [{
+            "title": "⚠️ Sorti mais absent de Jellyfin",
+            "description": "\n".join(lines),
+            "color": 0xE5645A,
+        }],
+    }
+
+
+def notify_missing(events):
+    """Alert once per missing event. The first run only records the current backlog."""
+    missing = [e for e in events if e.get("missing")]
+    with db_connect() as db:
+        already = {row["event_id"] for row in db.execute("SELECT event_id FROM notified_missing")}
+        initialized = db.execute(
+            "SELECT 1 FROM sync_state WHERE key='missing_initialized'").fetchone() is not None
+    fresh = [e for e in missing if e["id"] not in already]
+    if not fresh:
+        return []
+    sent = False
+    if initialized and DISCORD_WEBHOOK_URL:
+        try:
+            requests.post(DISCORD_WEBHOOK_URL, json=missing_payload(fresh), timeout=15).raise_for_status()
+            sent = True
+            log.info("Alerte Discord : %s sortie(s) absente(s) de Jellyfin", len(fresh))
+        except requests.RequestException as exc:
+            log.warning("Alerte Discord impossible : %s", type(exc).__name__)
+            return []  # retry on the next sync
+    now = iso_now()
+    with db_connect() as db:
+        db.executemany("INSERT OR REPLACE INTO notified_missing VALUES (?, ?)",
+                       [(e["id"], now) for e in fresh])
+        set_state(db, "missing_initialized", "1")
+        db.execute("DELETE FROM notified_missing WHERE event_id NOT IN (SELECT id FROM events)")
+    return fresh if sent else []
 
 
 # --------------------------------------------------------------------------- #
@@ -757,15 +836,17 @@ def perform_sync():
             set_state(db, "last_sync", now.isoformat())
 
         if jellyfin_ok:
-            available = compute_availability(library)
-            with db_connect() as db:
-                db.execute("DELETE FROM availability")
-                db.executemany("INSERT INTO availability VALUES (?, ?)", available.items())
+            save_availability(*compute_availability(library))
 
         warnings = list(failed)
         if not jellyfin_ok:
             warnings.append("jellyfin")
         refresh_cache(warnings=warnings)
+        if jellyfin_ok:
+            try:
+                notify_missing(CACHE["events"])
+            except Exception:
+                log.exception("Erreur lors de l'alerte des sorties manquantes")
         log.info("Synchronisation terminée : %s événements, %s actualisés, %s ignorés, %s erreurs",
                  len(CACHE["events"]), len(updated), skipped, len(failed))
     finally:

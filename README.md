@@ -9,6 +9,7 @@ It reads requests from Seerr, optionally reads the Jellyfin library, fetches met
 - **Month and agenda views**, with movie / series filters. The agenda view is the default on phones.
 - **Recent past included** (45 days by default), so you can see what came out this week.
 - **"Available in Jellyfin" badge** on episodes and movies already in the library, with direct links to Jellyfin, Seerr and TMDB.
+- **Missing releases**: episodes and digital movie releases that came out more than `MISSING_AFTER_DAYS` days ago but are still not in Jellyfin are flagged in red, with a "Manquants" filter and a Discord alert (once per item, only for new ones).
 - **iCalendar feed** at `/calendar.ics` (also `?type=movie` / `?type=tv`) to subscribe from a phone, Google Calendar, Outlook or Thunderbird.
 - **Movie dates that matter for a media server**: theatrical and digital (VOD / streaming) release dates for your region.
 - **Optional daily Discord digest** of today's releases.
@@ -57,7 +58,8 @@ Your `.env` file and the `data/` directory are local and must not be committed.
 | `JELLYFIN_URL` | No | | Base URL of Jellyfin, as reached from the container |
 | `JELLYFIN_API_KEY` | No | | Jellyfin API key |
 | `JELLYFIN_PUBLIC_URL` | No | `JELLYFIN_URL` | Jellyfin URL used for links opened in the browser |
-| `DISCORD_WEBHOOK_URL` | No | | Enables the daily digest of today's releases |
+| `DISCORD_WEBHOOK_URL` | No | | Enables the daily digest and the missing-release alerts |
+| `MISSING_AFTER_DAYS` | No | `2` | Days after release before an item absent from Jellyfin is flagged |
 | `DIGEST_HOUR` | No | `9` | Hour (local time) the digest is sent, within a 3-hour window |
 | `TZ` | No | `Europe/Paris` | Time zone used to decide what "today" is |
 | `PAST_DAYS` | No | `45` | How many past days stay visible |

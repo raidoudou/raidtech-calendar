@@ -209,6 +209,57 @@ def test_full_sync_with_availability(monkeypatch, seerr):
     assert [path for path, _ in seerr.calls] == ["request"]
 
 
+def test_missing_flags(monkeypatch, seerr):
+    setup_library(monkeypatch, seerr)
+    rc.perform_sync()
+    missing = {e["id"]: e["missing"] for e in rc.CACHE["events"]}
+    assert missing == {
+        "tv-20-s1-e1": False,  # in Jellyfin
+        "tv-20-s1-e2": True,   # aired 3 days ago, only a virtual item
+        "tv-20-s1-e3": False,  # not aired yet
+        "movie-30-0": False,   # theatrical release, not expected yet
+    }
+
+
+def test_missing_alerts_skip_backlog_then_fire_once(monkeypatch, seerr):
+    setup_library(monkeypatch, seerr)
+    monkeypatch.setattr(rc, "DISCORD_WEBHOOK_URL", "https://discord.test/hook")
+    sent = []
+    monkeypatch.setattr(rc.requests, "post", lambda url, json, timeout: sent.append(json) or type(
+        "R", (), {"raise_for_status": lambda self: None})())
+    rc.perform_sync()
+    assert sent == []  # first run only records the existing backlog
+
+    seerr.seasons[("20", 1, "fr-FR")].append(episode(1, 4, d(-5)))
+    with rc.db_connect() as db:
+        db.execute("UPDATE media_sync SET next_check='2000-01-01T00:00:00+00:00'")
+        db.execute("DELETE FROM season_cache")
+    rc.perform_sync()
+    assert len(sent) == 1
+    description = sent[0]["embeds"][0]["description"]
+    assert "S01E04" in description and "S01E02" not in description
+
+    rc.perform_sync()
+    assert len(sent) == 1  # never twice
+
+
+def test_failed_episode_check_keeps_previous_availability(monkeypatch, seerr):
+    setup_library(monkeypatch, seerr)
+    rc.perform_sync()
+    original = rc.jellyfin_get
+
+    def flaky(path, params=None):
+        if path.startswith("Shows/"):
+            raise requests.ConnectionError("timeout")
+        return original(path, params)
+
+    monkeypatch.setattr(rc, "jellyfin_get", flaky)
+    rc.perform_sync()
+    events = {e["id"]: e for e in rc.CACHE["events"]}
+    assert events["tv-20-s1-e1"]["available"] is True
+    assert events["tv-20-s1-e1"]["missing"] is False
+
+
 def test_jellyfin_outage_does_not_wipe_library_events(monkeypatch, seerr):
     setup_library(monkeypatch, seerr)
     rc.perform_sync()

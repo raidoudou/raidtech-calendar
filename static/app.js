@@ -43,7 +43,14 @@ function esc(value) {
 }
 
 function visible() {
+  if (state.filter === "missing") return state.events.filter((e) => e.missing);
   return state.events.filter((e) => state.filter === "all" || e.kind === state.filter);
+}
+
+function marker(e) {
+  if (e.available) return ' <span class="check">✓</span>';
+  if (e.missing) return ' <span class="warn">⚠</span>';
+  return "";
 }
 
 function byDate(events) {
@@ -73,9 +80,10 @@ function icon(e) { return e.kind === "movie" ? "🎬" : "📺"; }
 function chip(e, extraClass = "") {
   const past = e.date < todayKey() ? " past" : "";
   const avail = e.available ? " available" : "";
-  return `<button type="button" class="event ${e.kind}${past}${avail} ${extraClass}" data-id="${esc(e.id)}" title="${esc(e.title + " · " + e.subtitle)}">`
+  const missing = e.missing ? " missing" : "";
+  return `<button type="button" class="event ${e.kind}${past}${avail}${missing} ${extraClass}" data-id="${esc(e.id)}" title="${esc(e.title + " · " + e.subtitle)}">`
     + `<span class="event-title">${icon(e)} ${esc(e.title)}</span>`
-    + `<span class="event-meta">${esc(e.short)}${e.available ? ' <span class="check">✓</span>' : ""}</span>`
+    + `<span class="event-meta">${esc(e.short)}${marker(e)}</span>`
     + `</button>`;
 }
 
@@ -111,22 +119,27 @@ function renderMonth() {
 function renderAgenda() {
   const today = todayKey();
   const all = visible();
-  const hidden = all.filter((e) => e.date < today).length;
-  const events = state.showPast ? all : all.filter((e) => e.date >= today);
+  const showPast = state.showPast || state.filter === "missing";
+  const hidden = showPast ? 0 : all.filter((e) => e.date < today).length;
+  const events = showPast ? all : all.filter((e) => e.date >= today);
   const grouped = byDate(events);
   let html = "";
-  if (hidden && !state.showPast) {
+  if (hidden) {
     html += `<button type="button" class="ghost show-past" id="show-past">Afficher les ${hidden} sortie${hidden > 1 ? "s" : ""} passée${hidden > 1 ? "s" : ""}</button>`;
   }
-  if (!grouped.size) html += `<p class="empty">Rien de prévu pour l'instant.</p>`;
+  if (!grouped.size) {
+    html += `<p class="empty">${state.filter === "missing" ? "Tout est dans Jellyfin 👌" : "Rien de prévu pour l'instant."}</p>`;
+  }
   for (const [key, items] of grouped) {
-    html += `<div class="agenda-day${key === today ? " today" : ""}${key < today ? " past" : ""}">`
+    const dim = key < today && state.filter !== "missing";
+    html += `<div class="agenda-day${key === today ? " today" : ""}${dim ? " past" : ""}">`
       + `<div class="agenda-date"><span class="rel">${relativeLabel(key)}</span><span>${longDate(key)}</span></div>`
       + `<div class="agenda-items">`
-      + items.map((e) => `<button type="button" class="agenda-item ${e.kind}${e.available ? " available" : ""}" data-id="${esc(e.id)}">`
+      + items.map((e) => `<button type="button" class="agenda-item ${e.kind}${e.available ? " available" : ""}${e.missing ? " missing" : ""}" data-id="${esc(e.id)}">`
         + (e.poster ? `<img src="${esc(e.poster)}" alt="" loading="lazy">` : `<span class="noposter">${icon(e)}</span>`)
         + `<span class="agenda-text"><b>${esc(e.title)}</b><span>${esc(e.subtitle)}</span></span>`
         + (e.available ? `<span class="badge">✓ Dispo</span>` : "")
+        + (e.missing ? `<span class="badge bad">⚠ Manquant</span>` : "")
         + `</button>`).join("")
       + `</div></div>`;
   }
@@ -167,7 +180,8 @@ function showEvent(id) {
     + `<div><h3>${icon(e)} ${esc(e.title)}</h3>`
     + `<p class="sub"><b>${esc(e.subtitle)}</b></p>`
     + `<p class="when">${esc(longDate(e.date))} · ${relativeLabel(e.date)}`
-    + (e.available ? ` · <span class="badge">✓ Disponible dans Jellyfin</span>` : "") + `</p>`
+    + (e.available ? ` · <span class="badge">✓ Disponible dans Jellyfin</span>` : "")
+    + (e.missing ? ` · <span class="badge bad">⚠ Sorti mais absent de Jellyfin</span>` : "") + `</p>`
     + `<p>${esc(e.overview || "Aucun synopsis disponible.")}</p>`
     + links(e) + `</div></div>`;
   focusDetails();
@@ -206,6 +220,9 @@ async function load() {
     else if (!data.last_sync) setStatus("loading", "Première synchro en cours…");
     else if (warnings.length) setStatus("warn", `Synchro partielle (${warnings.length})`, "En erreur : " + warnings.join(", "));
     else setStatus("ok", "Synchronisé");
+    const missing = state.events.filter((e) => e.missing).length;
+    $("missing-pill").hidden = !missing;
+    $("missing-pill").textContent = `⚠ ${missing} manquant${missing > 1 ? "s" : ""}`;
     $("updated").textContent = data.last_sync
       ? "Dernière synchro : " + new Date(data.last_sync).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })
       : "";
@@ -229,6 +246,13 @@ $("today").onclick = () => { state.month = startOfMonth(new Date()); render(); }
 document.querySelectorAll(".filter").forEach((b) => b.onclick = () => {
   state.filter = b.dataset.filter; store("filter", state.filter); render();
 });
+$("missing-pill").onclick = () => {
+  state.filter = "missing";
+  state.view = "agenda";
+  render();
+  $("agenda").scrollIntoView({ behavior: "smooth", block: "start" });
+};
+
 document.querySelectorAll(".view").forEach((b) => b.onclick = () => {
   state.view = b.dataset.view; store("view", state.view); render();
 });

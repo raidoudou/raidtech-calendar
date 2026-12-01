@@ -17,6 +17,7 @@
       <p class="lede">Films et épisodes des médias demandés sur Seerr et présents dans Jellyfin</p>
     </div>
     <div class="top-actions">
+      <button type="button" id="missing-pill" class="missing-pill" hidden></button>
       <span class="status" id="status" data-state="loading">Chargement…</span>
       <button type="button" id="subscribe" class="ghost">📅 S'abonner</button>
     </div>
@@ -47,6 +48,7 @@
       <button type="button" class="filter" data-filter="all">Tout</button>
       <button type="button" class="filter" data-filter="movie">Films</button>
       <button type="button" class="filter" data-filter="tv">Séries</button>
+      <button type="button" class="filter" data-filter="missing">Manquants</button>
     </div>
   </section>
 
@@ -61,6 +63,7 @@
     <span><i class="dot movie"></i> Film</span>
     <span><i class="dot tv"></i> Épisode</span>
     <span><span class="check">✓</span> Disponible dans Jellyfin</span>
+    <span><span class="warn">⚠</span> Sorti mais absent de Jellyfin</span>
     <span id="updated" class="updated"></span>
   </section>
 

@@ -70,7 +70,7 @@ Your `.env` file and the `data/` directory are local and must not be committed.
 | `MISSING_AFTER_DAYS` | No | `2` | Days after release before an item absent from Jellyfin is flagged |
 | `DISCORD_INVITE_URL` | No | | Shows a "Rejoindre le Discord" button |
 | `DISCORD_LINK_URL` | No | `JELLYFIN_PUBLIC_URL/web/#/mypreferencesmenu` | Where people link Discord to Jellyfin (Raidtech RPC panel, which chains into JellyfinSecurity) |
-| `BOT_API_TOKEN` | No | | Enables `/api/announcements` for the Raidtech Discord bot (send as `Authorization: Bearer …`) |
+| `BOT_API_TOKEN` | No | | Enables `/api/announcements` for the Raidtech Discord bot (send as `Authorization: Bearer …`). Use at least 32 random characters, a shorter token logs a warning |
 | `CALENDAR_PUBLIC_URL` | No | request host | Public calendar URL given to the bot |
 | `WATCHING_DAYS` | No | `60` | A user who played an episode within this many days "watches" the series |
 | `DIGEST_HOUR` | No | `9` | Hour (local time) the digest is sent, within a 3-hour window |

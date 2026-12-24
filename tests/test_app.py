@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 from datetime import date, timedelta
@@ -404,3 +405,53 @@ def test_digest_payload_and_window(monkeypatch):
     assert rc.maybe_send_digest() is True
     assert "**Show** — S01E01 · Pilot ✅" in sent[0]["embeds"][0]["description"]
     assert rc.maybe_send_digest() is False  # once a day
+
+
+# ------------------------------------------------------------------ security
+
+def test_tmdb_key_never_reaches_the_logs(monkeypatch, caplog):
+    monkeypatch.setattr(rc, "TMDB_API_KEY", "fake-v3-key")
+    monkeypatch.setattr(rc, "TMDB_BASE_URL", "http://127.0.0.1:9")  # nothing listens there: real retries
+    monkeypatch.setattr(rc.HTTP.get_adapter("http://"), "max_retries", rc.Retry(total=1, backoff_factor=0))
+    caplog.set_level(logging.DEBUG)  # like LOG_LEVEL=DEBUG: only the root logger changes
+    with pytest.raises(requests.ConnectionError) as error:
+        rc.tmdb_api_get("tv/1")
+    assert "fake-v3-key" not in caplog.text
+    assert "fake-v3-key" not in str(error.value)
+
+
+def test_sync_error_details_are_logged_but_not_public(monkeypatch, caplog):
+    def broken():
+        raise requests.ConnectionError("HTTPConnectionPool(host='seerr.internal', port=5055)")
+
+    monkeypatch.setattr(rc, "perform_sync", broken)
+    rc.sync_once()
+    client = rc.app.test_client()
+    for path in ("/health", "/api/events"):
+        response = client.get(path)
+        assert response.json["error"] == rc.SYNC_ERROR
+        assert "seerr.internal" not in response.get_data(as_text=True)
+    assert "seerr.internal" in caplog.text
+
+
+def test_ics_escape_neutralises_every_line_break():
+    assert rc.ics_escape("a\rEND:VEVENT\r\nb\nc") == "a\\nEND:VEVENT\\nb\\nc"
+    assert rc.ics_escape("a\x00\x0b\x0c\x1fb\tc") == "ab\tc"
+
+
+@pytest.mark.parametrize("path", ["/", "/api/events", "/api/announcements", "/calendar.ics", "/health", "/static/app.js"])
+def test_security_headers_on_every_response(path):
+    headers = rc.app.test_client().get(path).headers
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    policy = headers["Content-Security-Policy"]
+    assert "default-src 'self'" in policy and "https://image.tmdb.org" in policy
+    assert "unsafe-inline" not in policy
+    assert "frame-ancestors" not in policy  # embedded in Jellyfin
+
+
+@pytest.mark.parametrize("token, warned", [("", False), ("short", True), ("x" * 32, False)])
+def test_short_bot_token_logs_a_warning(monkeypatch, caplog, token, warned):
+    monkeypatch.setattr(rc, "BOT_API_TOKEN", token)
+    rc.warn_weak_token()
+    assert ("BOT_API_TOKEN" in caplog.text) is warned
+    assert "short" not in caplog.text

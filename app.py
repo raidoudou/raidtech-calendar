@@ -22,6 +22,9 @@ except ImportError:  # pragma: no cover
 app = Flask(__name__)
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 log = app.logger
+# urllib3 logs full request paths on every retry (WARNING) and request (DEBUG), TMDB's api_key included.
+# Failures are still logged here, without the key.
+logging.getLogger("urllib3").setLevel(logging.ERROR)
 
 
 def env_int(name, default, minimum=None):
@@ -51,6 +54,7 @@ BOT_API_TOKEN = os.environ.get("BOT_API_TOKEN", "").strip()
 CALENDAR_PUBLIC_URL = os.environ.get("CALENDAR_PUBLIC_URL", "").rstrip("/")
 WATCHING_DAYS = env_int("WATCHING_DAYS", 60, 1)
 ANNOUNCE_PAST_DAYS = 7
+MIN_TOKEN_LENGTH = 32
 
 SYNC_SECONDS = env_int("SYNC_SECONDS", 3600, 300)
 MEDIA_CACHE_HOURS = env_int("MEDIA_CACHE_HOURS", 6, 1)
@@ -76,6 +80,21 @@ LOCK = threading.Lock()
 SYNC_LOCK = threading.Lock()
 STARTED_AT = time.time()
 
+# Shown publicly by /health and /api/events: the details (hosts, URLs) stay in the logs.
+SYNC_ERROR = "La synchronisation a échoué, détails dans les journaux du serveur"
+# Images come from TMDB; the cloudflareinsights hosts are Cloudflare Web Analytics, which Cloudflare
+# injects into proxied pages. No frame-ancestors: the page can be embedded in Jellyfin.
+CONTENT_SECURITY_POLICY = "; ".join((
+    "default-src 'self'",
+    "script-src 'self' https://static.cloudflareinsights.com",
+    "connect-src 'self' https://cloudflareinsights.com",
+    "img-src 'self' data: https://image.tmdb.org",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+))
+
+ICS_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 GENERIC_EPISODE_NAME = re.compile(r"^\s*(é|e)pisode\s*\d+\s*$", re.IGNORECASE)
 
 HTTP = requests.Session()
@@ -1004,14 +1023,18 @@ def perform_sync():
         SYNC_LOCK.release()
 
 
+def sync_once():
+    try:
+        perform_sync()
+    except Exception:
+        with LOCK:
+            CACHE["error"] = SYNC_ERROR
+        log.exception("Échec de synchronisation")
+
+
 def sync_loop():
     while True:
-        try:
-            perform_sync()
-        except Exception as exc:
-            with LOCK:
-                CACHE["error"] = str(exc)
-            log.exception("Échec de synchronisation")
+        sync_once()
         time.sleep(SYNC_SECONDS)
 
 
@@ -1075,8 +1098,11 @@ def digest_loop():
 # --------------------------------------------------------------------------- #
 
 def ics_escape(text):
-    return (str(text or "").replace("\\", "\\\\").replace(";", "\\;")
-            .replace(",", "\\,").replace("\r\n", "\\n").replace("\n", "\\n"))
+    # A lone \r counts as a line break for some parsers; other control characters are not allowed at all.
+    text = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = ICS_CONTROL_CHARS.sub("", text)
+    return (text.replace("\\", "\\\\").replace(";", "\\;")
+            .replace(",", "\\,").replace("\n", "\\n"))
 
 
 def ics_fold(line):
@@ -1146,6 +1172,13 @@ def compute_asset_version():
 
 
 ASSET_VERSION = compute_asset_version()
+
+
+@app.after_request
+def security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+    return response
 
 
 @app.route("/")
@@ -1259,11 +1292,19 @@ def health():
 _STARTED = False
 
 
+def warn_weak_token():
+    """Only a warning: refusing the token would silently cut the bot off."""
+    if BOT_API_TOKEN and len(BOT_API_TOKEN) < MIN_TOKEN_LENGTH:
+        log.warning("BOT_API_TOKEN fait moins de %s caractères : génères-en un plus long "
+                    "(openssl rand -base64 32)", MIN_TOKEN_LENGTH)
+
+
 def bootstrap():
     global _STARTED
     if _STARTED:
         return
     _STARTED = True
+    warn_weak_token()
     init_db()
     try:
         refresh_cache()

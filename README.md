@@ -4,6 +4,12 @@ Raidtech Calendar is a self-hosted calendar of movie releases and TV episodes fo
 
 It reads requests from Seerr, optionally reads the Jellyfin library, fetches metadata from TMDB (directly or through Seerr) and stores events and caches in SQLite.
 
+![The month view: episodes in blue, movies in orange, a green check when they are in Jellyfin and a red warning when they are missing, with the details of the selected episode below](docs/images/month.png)
+
+<p align="center"><img src="docs/images/agenda.png" alt="The agenda view on a phone: the next releases day by day, with their posters" width="300"></p>
+
+The interface is in French. The titles and posters above are made up.
+
 ## Features
 
 - **Month and agenda views**, with movie / series filters. The agenda view is the default on phones.

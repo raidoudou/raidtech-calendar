@@ -140,7 +140,7 @@ The interface can be published through any reverse proxy, and embedded in Jellyf
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements-dev.txt
+pip install -r requirements-dev.txt -c constraints.txt
 pytest
 ```
 

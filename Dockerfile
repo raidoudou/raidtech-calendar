@@ -5,8 +5,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TZ=Europe/Paris
 
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt constraints.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
 COPY app.py .
 COPY templates ./templates
 COPY static ./static
